@@ -580,6 +580,33 @@ impl<P: NoncePersistence> NonceAllocator<P> {
         }
         Ok(guard.state.nonce_prefix)
     }
+
+    /// Returns the nonce domain bound to this allocator.
+    pub fn domain(&self) -> Result<NonceDomain, NonceError> {
+        let guard = self.inner.lock().map_err(|_| NonceError::LockPoisoned)?;
+        if guard.tainted {
+            return Err(NonceError::UntrustedState);
+        }
+        Ok(guard.state.domain)
+    }
+
+    /// Returns the vault ID bound to this allocator.
+    pub fn vault_id(&self) -> Result<[u8; 16], NonceError> {
+        let guard = self.inner.lock().map_err(|_| NonceError::LockPoisoned)?;
+        if guard.tainted {
+            return Err(NonceError::UntrustedState);
+        }
+        Ok(guard.state.vault_id)
+    }
+
+    /// Returns the key ID bound to this allocator.
+    pub fn key_id(&self) -> Result<[u8; 16], NonceError> {
+        let guard = self.inner.lock().map_err(|_| NonceError::LockPoisoned)?;
+        if guard.tainted {
+            return Err(NonceError::UntrustedState);
+        }
+        Ok(guard.state.key_id)
+    }
 }
 
 /// Errors returned by persistent nonce allocation and metadata validation.

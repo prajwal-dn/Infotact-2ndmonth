@@ -59,17 +59,8 @@ fn create_temp_file(directory: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-/// Atomically replaces a metadata file.
-///
-/// The temporary file is created in the target directory so that rename
-/// remains on the same filesystem. The file is synced before rename, and
-/// the parent directory is synced after rename.
-///
-/// The caller must ensure the directory is trusted and appropriately
-/// permissioned. This function does not provide rollback protection.
-pub fn atomic_write(directory: &Path, filename: &str, contents: &[u8]) -> io::Result<()> {
-    validate_filename(filename)?;
-
+/// Writes and syncs `contents` into a new restrictive temporary file in `directory`.
+fn write_and_sync_temp_file(directory: &Path, contents: &[u8]) -> io::Result<PathBuf> {
     if !directory.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -83,7 +74,30 @@ pub fn atomic_write(directory: &Path, filename: &str, contents: &[u8]) -> io::Re
         temp_file.write_all(contents)?;
         temp_file.sync_all()?;
         drop(temp_file);
+        Ok(())
+    })();
 
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    Ok(temp_path)
+}
+
+/// Atomically replaces a metadata file.
+///
+/// The temporary file is created in the target directory so that rename
+/// remains on the same filesystem. The file is synced before rename, and
+/// the parent directory is synced after rename.
+///
+/// The caller must ensure the directory is trusted and appropriately
+/// permissioned. This function does not provide rollback protection.
+pub fn atomic_write(directory: &Path, filename: &str, contents: &[u8]) -> io::Result<()> {
+    validate_filename(filename)?;
+    let temp_path = write_and_sync_temp_file(directory, contents)?;
+
+    let write_result = (|| {
         let destination = directory.join(filename);
         fs::rename(&temp_path, &destination)?;
 
@@ -98,6 +112,24 @@ pub fn atomic_write(directory: &Path, filename: &str, contents: &[u8]) -> io::Re
     }
 
     write_result
+}
+
+/// Atomically creates a brand-new metadata file without overwriting an existing one.
+///
+/// Writes and syncs a temporary file in `directory`, then links it into place
+/// via `fs::hard_link` so concurrent creators race atomically and any second
+/// creator fails with `io::ErrorKind::AlreadyExists`.
+pub fn atomic_create_new(directory: &Path, filename: &str, contents: &[u8]) -> io::Result<()> {
+    validate_filename(filename)?;
+    let temp_path = write_and_sync_temp_file(directory, contents)?;
+    let destination = directory.join(filename);
+
+    let link_result = fs::hard_link(&temp_path, &destination);
+    let _ = fs::remove_file(&temp_path);
+    link_result?;
+
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -192,6 +224,20 @@ mod tests {
         let result = atomic_write(&missing, "vault.meta", b"data");
 
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn atomic_create_new_refuses_overwrite() {
+        use super::atomic_create_new;
+
+        let directory = test_directory();
+
+        atomic_create_new(&directory, "new.meta", b"first").unwrap();
+        let err = atomic_create_new(&directory, "new.meta", b"second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(directory.join("new.meta")).unwrap(), b"first");
 
         fs::remove_dir_all(directory).unwrap();
     }

@@ -290,3 +290,39 @@ The persistent nonce allocator (`src/nonce/mod.rs`) stores monotonic 64-bit coun
 - **96-bit Nonce:** `nonce = nonce_prefix (4 bytes) || counter (8 bytes BE)`.
 - **Validation:** Parsers enforce exact 83-byte length, `QVNC` magic, version `1`, valid domain (`1` or `2`), SHA-256 checksum match, and expected `vault_id`, `key_id`, and `domain`. Any mismatch fails closed.
 - **Checksums vs. Tampering:** The SHA-256 digest detects accidental bit-flips and truncation; it is unkeyed and does not defend against an attacker with write access to the backing store or full-store snapshot rollback.
+
+## 16. Wrapped DEK Record Format (`.qvdk`) [Implemented]
+
+The wrapped DEK record (`src/dek/mod.rs`) stores a per-file 256-bit Data Encryption Key encrypted with AES-256-GCM under an HKDF-derived `KeyPurpose::DekWrapping` key using a nonce durably allocated from `NonceDomain::DekWrapping`.
+
+### 16.1 Binary Layout
+
+The record has a fixed 72-byte header followed by the 48-byte AES-256-GCM ciphertext + tag (120 bytes total for version 1):
+
+| Offset | Field | Type / Size | Description |
+|---|---|---|---|
+| `0..4` | Magic | 4 bytes (`ASCII`) | Fixed magic bytes: `QVDK` (`0x51 0x56 0x44 0x4B`) |
+| `4..6` | Format Version | `u16` (big-endian) | Format version (currently `1`) |
+| `6..22` | Vault ID | 16 bytes | Non-zero 128-bit vault identifier |
+| `22..38` | File ID | 16 bytes | Non-zero 128-bit file identifier |
+| `38..54` | Wrapping Key ID | 16 bytes | Non-zero 128-bit wrapping key / nonce state identifier |
+| `54..55` | Purpose | `u8` | `1` = `DekWrapping` |
+| `55..56` | Algorithm | `u8` | `1` = `Aes256Gcm` |
+| `56..68` | AES-GCM Nonce | 12 bytes | Durable 96-bit nonce from `NonceDomain::DekWrapping` |
+| `68..72` | Ciphertext Length | `u32` (big-endian) | Byte length of following ciphertext + tag (`48`) |
+| `72..120` | Ciphertext + Tag | 48 bytes | 32-byte encrypted DEK + 16-byte GCM authentication tag |
+
+### 16.2 Associated Authenticated Data (AAD)
+
+```text
+AAD = "QuantumVault/wrapped-dek/" || version (2B BE) || vault_id (16B) || file_id (16B) || wrapping_key_id (16B) || "QuantumVault/v1/dek-wrapping/" || "aes-256-gcm"
+```
+
+### 16.3 Strict Validation Rules
+
+1. Total record size must not exceed `1,024` bytes.
+2. Magic must equal `QVDK` and version must equal `1`.
+3. `vault_id`, `file_id`, and `wrapping_key_id` must all be non-zero.
+4. `purpose` must equal `1` and `algorithm` must equal `1`.
+5. `ciphertext_len` must equal `48` (32-byte DEK + 16-byte tag) and `total_length == 72 + ciphertext_len`.
+6. Plaintext DEK bytes are never stored on disk; authentication failure returns an error without exposing key material.

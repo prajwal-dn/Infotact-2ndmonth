@@ -213,10 +213,25 @@ Protected key records generate a 96-bit (12-byte) cryptographically secure rando
   - A crash after durable persistence wastes the in-flight reserved counter(s) on restart rather than risking nonce reuse.
 - **Rollback Limitation:** Local durable counter persistence does **not** protect against full backing-store rollback (e.g., restoring an older filesystem snapshot). Rollback protection requires a trusted external anchor.
 
-### 11.5 Remaining Limitations (Not Yet Implemented)
+### 11.5 Per-File DEK Generation, Wrapping, Persistence & Recovery (Day 14)
+
+- **Module:** `src/dek/mod.rs` (`DataEncryptionKey`, `DekWrappingKey`, `WrappedDekRecord`, `DekError`).
+- **DEK Generation:** `DataEncryptionKey::generate()` allocates a 256-bit (32-byte) OS-random key via `getrandom`, stored in `SecretBytes` (zeroized on drop, redacted in `Debug`).
+- **Wrapping Key Derivation:** `DekWrappingKey::derive()` uses HKDF-SHA-256 with `KeyPurpose::DekWrapping` (`b"QuantumVault/v1/dek-wrapping"`), preserving purpose separation from `VaultMaster`, `KemPrivateKeyProtection`, and `DsaPrivateKeyProtection`.
+- **Nonce Allocator Integration:** `wrap_dek()` obtains 96-bit AES-GCM nonces exclusively from `NonceAllocator` and programmatically enforces `NonceDomain::DekWrapping`, matching `vault_id`, and matching `wrapping_key_id`. No independent random wrapping nonces are generated.
+- **Authenticated Wrapping (AES-256-GCM):**
+  - AAD binds format version, `vault_id`, `file_id`, `wrapping_key_id`, wrapping purpose (`QuantumVault/v1/dek-wrapping`), and algorithm (`aes-256-gcm`).
+  - `unwrap_dek()` reconstructs the exact AAD and fails closed on any identity mismatch, format mismatch, or authentication failure without exposing partial plaintext.
+- **Atomic Persistence & Recovery:**
+  - `generate_and_save_file_dek()` and `save_new_wrapped_dek_record()` refuse to overwrite an existing `.qvdk` record (`RecordAlreadyExists`) to prevent silent DEK regeneration.
+  - `replace_wrapped_dek_record()` supports explicit atomic replacement via `storage::atomic_write()` (`0600` permissions on Unix).
+  - `load_wrapped_dek_record()` and `load_and_unwrap_dek()` enforce strict binary parsing and fail closed on missing, truncated, oversized, or tampered records.
+
+### 11.6 Remaining Limitations (Not Yet Implemented)
 
 - Persistent vault master-key hierarchy integration and lifecycle (unlock/lock of entire vault).
-- Per-file DEK generation, wrapping, and persistence (using `NonceDomain::DekWrapping`).
+- Integration of ML-KEM shared-secret recovery into the vault key hierarchy.
 - AES-256-GCM chunk-level file encryption and persistent filesystem storage (using `NonceDomain::FileChunk`).
 - Rollback protection against external backing-store restoration (requires a trusted external anchor).
-- Writable FUSE filesystem encryption (remains disabled until DEK wrapping, chunk encryption, and remount recovery are integrated and tested).
+- Cross-process/multi-instance nonce locking on non-Unix platforms (relies on Unix `flock(LOCK_EX)`).
+- Writable FUSE filesystem encryption (remains disabled until chunk encryption and remount recovery are integrated and tested).
