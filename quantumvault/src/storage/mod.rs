@@ -16,7 +16,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_ATTEMPTS: usize = 32;
 
 /// Checks that a metadata filename is a single normal path component.
-fn validate_filename(filename: &str) -> io::Result<()> {
+pub(crate) fn validate_filename(filename: &str) -> io::Result<()> {
     let path = Path::new(filename);
     let mut components = path.components();
 
@@ -30,7 +30,7 @@ fn validate_filename(filename: &str) -> io::Result<()> {
 }
 
 /// Creates a new temporary file with restrictive permissions.
-fn create_temp_file(directory: &Path) -> io::Result<(PathBuf, File)> {
+pub(crate) fn create_temp_file(directory: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
 

@@ -326,3 +326,54 @@ AAD = "QuantumVault/wrapped-dek/" || version (2B BE) || vault_id (16B) || file_i
 4. `purpose` must equal `1` and `algorithm` must equal `1`.
 5. `ciphertext_len` must equal `48` (32-byte DEK + 16-byte tag) and `total_length == 72 + ciphertext_len`.
 6. Plaintext DEK bytes are never stored on disk; authentication failure returns an error without exposing key material.
+
+## 17. Chunked Encrypted File Format (`.qvlt`) [Implemented]
+
+The chunked file encryption module (`src/file_crypto/mod.rs`) encrypts and authenticates file contents in bounded chunks using AES-256-GCM under a per-file `DataEncryptionKey` and persistent nonces from `NonceAllocator` (`NonceDomain::FileChunk`).
+
+### 17.1 File Header (50 bytes fixed)
+
+All multi-byte integers are big-endian.
+
+| Offset | Field | Type / Size | Description |
+|---|---|---|---|
+| `0..4` | Magic | 4 bytes (`ASCII`) | Fixed magic bytes: `QVLT` (`0x51 0x56 0x4C 0x54`) |
+| `4..6` | Format Version | `u16` (BE) | Format version (currently `1`) |
+| `6..22` | Vault ID | 16 bytes | Non-zero 128-bit vault identifier |
+| `22..38` | File ID | 16 bytes | Non-zero 128-bit file identifier |
+| `38..42` | Chunk Size | `u32` (BE) | Maximum plaintext bytes per chunk (`4096..=16,777,216`) |
+| `42..50` | Chunk Count | `u64` (BE) | Total number of encrypted chunk records (`>= 1`; `1` for empty files) |
+
+### 17.2 Chunk Record Layout (repeated `Chunk Count` times)
+
+| Offset (relative) | Field | Type / Size | Description |
+|---|---|---|---|
+| `0..8` | Chunk Index | `u64` (BE) | 0-based sequential chunk index (`0..chunk_count - 1`) |
+| `8..20` | Nonce | 12 bytes | 96-bit AES-GCM nonce allocated from `NonceDomain::FileChunk` bound to `dek.key_id()` |
+| `20..24` | Ciphertext Length | `u32` (BE) | Byte length of ciphertext + tag (`16..=chunk_size + 16`; `16` only for empty-file chunk 0) |
+| `24..24+L` | Ciphertext + Tag | `L` bytes | AES-256-GCM ciphertext followed by 16-byte GCM tag |
+
+### 17.3 Associated Authenticated Data (AAD)
+
+Every chunk authenticates:
+
+```text
+AAD = "QuantumVault/file-chunk/"
+    || version (2B BE)
+    || vault_id (16B)
+    || file_id (16B)
+    || chunk_size (4B BE)
+    || chunk_index (8B BE)
+    || plaintext_len (4B BE)
+    || is_final (1B: 0x00 or 0x01)
+```
+
+### 17.4 Strict Parsing, Bounds & Recovery Rules
+
+1. Magic must equal `QVLT`, version must equal `1`, and `vault_id`/`file_id` must be non-zero and match expected identities.
+2. `chunk_size` must be within `[4096, 16_777_216]` bytes (4 KiB to 16 MiB).
+3. `chunk_count` must be `>= 1`. Empty files are encoded with `chunk_count == 1`, `chunk_index == 0`, `plaintext_len == 0`, and `ciphertext_len == 16` (16-byte GCM tag authenticating header metadata and `is_final = true`).
+4. Chunk indices must strictly match `0, 1, ..., chunk_count - 1` (rejecting missing, duplicated, or reordered chunks).
+5. `ciphertext_len` must be within `[16, chunk_size + 16]` for a single-chunk empty file and `[17, chunk_size + 16]` for non-empty chunks using checked arithmetic; non-final chunks must have `plaintext_len == chunk_size`.
+6. Each chunk is authenticated with AES-256-GCM before any plaintext bytes are written to the output stream or temporary file. Note that `decrypt_stream` writes to an arbitrary `Write` stream and cannot roll back earlier authenticated chunks if a later chunk fails.
+7. `encrypt_file` and `decrypt_file` write to restrictive `0600` temporary files and atomically rename only on full success; any error cleans up temporary files without publishing partial output.

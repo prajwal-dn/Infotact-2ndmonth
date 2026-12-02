@@ -127,6 +127,21 @@ impl DataEncryptionKey {
     pub fn is_empty(&self) -> bool {
         self.secret.is_empty()
     }
+
+    /// Computes a deterministic, non-secret 128-bit key identifier from this DEK's
+    /// actual key material using a domain-separated SHA-256 hash.
+    pub fn key_id(&self) -> [u8; 16] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"QuantumVault/v1/dek-key-id");
+        hasher.update(self.secret.expose());
+        let digest = hasher.finalize();
+        let mut key_id = [0_u8; 16];
+        key_id.copy_from_slice(&digest[..16]);
+        if key_id.iter().all(|&b| b == 0) {
+            key_id[0] = 1;
+        }
+        key_id
+    }
 }
 
 impl fmt::Debug for DataEncryptionKey {

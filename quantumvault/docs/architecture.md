@@ -110,6 +110,7 @@ Implemented:
 - Purpose separation between ML-KEM and ML-DSA private key protection.
 - Persistent, concurrency-safe AES-256-GCM nonce allocation (`src/nonce/mod.rs`, `.qvnc` format) with domain separation (`DekWrapping`, `FileChunk`), SHA-256 metadata integrity checks, and crash-safe write-ahead atomic persistence.
 - Per-file 256-bit DEK generation, AES-256-GCM wrapping/unwrapping, and atomic `.qvdk` persistence/recovery (`src/dek/mod.rs`) integrated with `NonceDomain::DekWrapping` and `KeyPurpose::DekWrapping`.
+- Streaming chunked AES-256-GCM file encryption and decryption (`src/file_crypto/mod.rs`, `.qvlt` format) using per-file `DataEncryptionKey`s, `NonceDomain::FileChunk` persistent nonces, per-chunk AAD binding, bounded chunk sizes (`4 KiB..=16 MiB`), and atomic temporary-file publication with cleanup on failure.
 - Atomic metadata file replacement with file and directory synchronization.
 - Restrictive 0600 permissions for newly created metadata and key records.
 - Comprehensive unit test suite covering crypto, key management, recovery, persistent nonce allocation, DEK wrapping/recovery, concurrency, crash injection, tampering, and filesystem.
