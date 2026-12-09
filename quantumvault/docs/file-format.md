@@ -377,3 +377,38 @@ AAD = "QuantumVault/file-chunk/"
 5. `ciphertext_len` must be within `[16, chunk_size + 16]` for a single-chunk empty file and `[17, chunk_size + 16]` for non-empty chunks using checked arithmetic; non-final chunks must have `plaintext_len == chunk_size`.
 6. Each chunk is authenticated with AES-256-GCM before any plaintext bytes are written to the output stream or temporary file. Note that `decrypt_stream` writes to an arbitrary `Write` stream and cannot roll back earlier authenticated chunks if a later chunk fails.
 7. `encrypt_file` and `decrypt_file` write to restrictive `0600` temporary files and atomically rename only on full success; any error cleans up temporary files without publishing partial output.
+
+## 18. Vault Metadata (`.qvvt`) & Authenticated Manifest (`.qvmf`) [Implemented]
+
+Milestone 1 (`src/vault/mod.rs`) implements vault identity initialization, password-based Argon2id/HKDF-SHA-256 unlock, and AES-256-GCM authenticated manifest persistence. Encrypted FUSE reads/writes remain unimplemented.
+
+### 18.1 Vault Header Record (`vault.qvvt`, 50 bytes fixed)
+
+| Offset | Field | Type / Size | Description |
+|---|---|---|---|
+| `0..4` | Magic | 4 bytes (`ASCII`) | `QVVT` (`0x51 0x56 0x56 0x54`) |
+| `4..6` | Format Version | `u16` (BE) | Currently `1` |
+| `6..22` | Vault ID | 16 bytes | Non-zero CSPRNG 128-bit vault identifier |
+| `22..38` | Argon2id Salt | 16 bytes | Fresh random salt for `derive_password_key` |
+| `38..42` | Argon2 Memory KiB | `u32` (BE) | `65536` (64 MiB) |
+| `42..46` | Argon2 Iterations | `u32` (BE) | `3` |
+| `46..50` | Argon2 Parallelism | `u32` (BE) | `1` |
+
+### 18.2 Encrypted Manifest Record (`manifest.qvmf`)
+
+**Header (58 bytes fixed, big-endian):**
+
+| Offset | Field | Type / Size | Description |
+|---|---|---|---|
+| `0..4` | Magic | 4 bytes (`ASCII`) | `QVMF` (`0x51 0x56 0x4D 0x46`) |
+| `4..6` | Format Version | `u16` (BE) | Currently `1` |
+| `6..22` | Vault ID | 16 bytes | Non-zero 128-bit vault identifier |
+| `22..38` | Record Salt | 16 bytes | Fresh random salt per save (derives per-save AEAD key via HKDF-SHA-256) |
+| `38..50` | AES-GCM Nonce | 12 bytes | Fresh 96-bit nonce |
+| `50..54` | Flags | `u32` (BE) | Reserved (`0`) |
+| `54..58` | Ciphertext Length | `u32` (BE) | `>= 16`, total record `<= 16 MiB` |
+| `58..` | Ciphertext + Tag | Variable | AES-256-GCM encrypted manifest payload + 16-byte tag |
+
+**AAD:** `"QuantumVault/manifest/" || version (2B BE) || vault_id (16B) || record_salt (16B)`.
+
+**Plaintext Manifest Payload:** `vault_id` (16B) || `revision` (`u64` BE) || `next_ino` (`u64` BE, `>= 2`) || `entry_count` (`u32` BE) || `[ino (u64 BE) || file_id (16B) || name_len (u16 BE) || utf8_name]`*.

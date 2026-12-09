@@ -221,6 +221,7 @@ pub enum KeyPurpose {
     DekWrapping,
     KemPrivateKeyProtection,
     DsaPrivateKeyProtection,
+    ManifestProtection,
 }
 
 impl KeyPurpose {
@@ -230,6 +231,7 @@ impl KeyPurpose {
             Self::DekWrapping => b"QuantumVault/v1/dek-wrapping",
             Self::KemPrivateKeyProtection => b"QuantumVault/v1/kem-private-key-protection",
             Self::DsaPrivateKeyProtection => b"QuantumVault/v1/dsa-private-key-protection",
+            Self::ManifestProtection => b"QuantumVault/v1/manifest-protection",
         }
     }
 }
