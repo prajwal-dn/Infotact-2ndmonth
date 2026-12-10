@@ -412,3 +412,14 @@ Milestone 1 (`src/vault/mod.rs`) implements vault identity initialization, passw
 **AAD:** `"QuantumVault/manifest/" || version (2B BE) || vault_id (16B) || record_salt (16B)`.
 
 **Plaintext Manifest Payload:** `vault_id` (16B) || `revision` (`u64` BE) || `next_ino` (`u64` BE, `>= 2`) || `entry_count` (`u32` BE) || `[ino (u64 BE) || file_id (16B) || name_len (u16 BE) || utf8_name]`*.
+
+## 19. Encrypted Backing-Store Directory Layout (`src/filesystem/backing_store.rs`) [Implemented]
+
+Milestone 2 stores encrypted vault artifacts using opaque 32-character lowercase hex `file_id` filenames rather than user-supplied filenames:
+
+- `vault.qvvt` — Vault header and Argon2id salt/parameters.
+- `manifest.qvmf` (+ `manifest.qvmf.lock`) — Authenticated filename/inode/`file_id` manifest.
+- `dek_wrapping.qvnc` (+ `dek_wrapping.qvnc.lock`) — Vault-wide `NonceDomain::DekWrapping` counter state.
+- `<file_id_hex>.qvdk` — Wrapped per-file 256-bit DEK.
+- `<file_id_hex>.qvnc` (+ `<file_id_hex>.qvnc.lock`) — Per-file `NonceDomain::FileChunk` counter state.
+- `<file_id_hex>.qvlt` (+ `<file_id_hex>.qvlt.lock`) — Chunked AES-256-GCM encrypted file contents.
