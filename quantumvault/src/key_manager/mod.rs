@@ -3,8 +3,9 @@
 //! Implements secret-memory handling, OS-backed randomness, Argon2id
 //! password derivation, and purpose-separated HKDF-SHA-256 derivation.
 //! Protected private-key encryption, serialization, persistence, and recovery
-//! primitives are implemented; production filesystem encryption and durable
-//! nonce allocation remain pending.
+//! primitives are implemented. Encrypted filesystem persistence uses the vault,
+//! DEK, nonce, file-crypto, and backing-store modules; it remains an educational
+//! prototype rather than production-certified software.
 
 use std::error::Error;
 use std::fmt;
@@ -181,11 +182,24 @@ const ARGON2_PARALLELISM: u32 = 1;
 /// Holds sensitive bytes and clears its owned buffer when dropped.
 pub struct SecretBytes {
     bytes: Vec<u8>,
+    #[cfg(unix)]
+    memory_locked: bool,
 }
 
 impl SecretBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+        #[cfg(unix)]
+        let memory_locked = if bytes.is_empty() {
+            false
+        } else {
+            // Best effort only: process limits and OS policy can reject mlock.
+            unsafe { libc::mlock(bytes.as_ptr().cast(), bytes.len()) == 0 }
+        };
+        Self {
+            bytes,
+            #[cfg(unix)]
+            memory_locked,
+        }
     }
 
     pub fn expose(&self) -> &[u8] {
@@ -204,6 +218,13 @@ impl SecretBytes {
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         self.bytes.zeroize();
+        #[cfg(unix)]
+        if self.memory_locked && !self.bytes.is_empty() {
+            // The owned vector has not been resized, so this is the same region locked above.
+            unsafe {
+                libc::munlock(self.bytes.as_ptr().cast(), self.bytes.len());
+            }
+        }
     }
 }
 
@@ -486,6 +507,16 @@ pub fn save_protected_key_record(
     crate::storage::atomic_write(directory, filename, &bytes).map_err(ProtectedKeyError::from)
 }
 
+/// Persists a protected-key record only when the destination does not exist.
+pub fn save_protected_key_record_new(
+    directory: &Path,
+    filename: &str,
+    record: &ProtectedKeyRecord,
+) -> Result<(), ProtectedKeyError> {
+    let bytes = record.to_bytes();
+    crate::storage::atomic_create_new(directory, filename, &bytes).map_err(ProtectedKeyError::from)
+}
+
 /// Protects an ML-KEM private key and saves it to disk under `filename`.
 pub fn save_mlkem_private_key_as(
     directory: &Path,
@@ -518,6 +549,23 @@ pub fn save_mlkem_private_key(
         vault_id,
         private_key,
     )
+}
+
+/// Protects and exclusively creates an ML-KEM private-key record.
+pub fn save_mlkem_private_key_new(
+    directory: &Path,
+    password: &[u8],
+    vault_id: [u8; 16],
+    private_key: &[u8],
+) -> Result<ProtectedKeyRecord, ProtectedKeyError> {
+    let record = protect_private_key(
+        password,
+        vault_id,
+        ProtectedKeyKind::MlKemPrivateKey,
+        private_key,
+    )?;
+    save_protected_key_record_new(directory, MLKEM_PRIVATE_KEY_FILENAME, &record)?;
+    Ok(record)
 }
 
 /// Saves an existing ML-KEM protected key record to disk under `MLKEM_PRIVATE_KEY_FILENAME`.
@@ -563,6 +611,23 @@ pub fn save_mldsa_private_key(
         vault_id,
         private_key,
     )
+}
+
+/// Protects and exclusively creates an ML-DSA private-key record.
+pub fn save_mldsa_private_key_new(
+    directory: &Path,
+    password: &[u8],
+    vault_id: [u8; 16],
+    private_key: &[u8],
+) -> Result<ProtectedKeyRecord, ProtectedKeyError> {
+    let record = protect_private_key(
+        password,
+        vault_id,
+        ProtectedKeyKind::MlDsaPrivateKey,
+        private_key,
+    )?;
+    save_protected_key_record_new(directory, MLDSA_PRIVATE_KEY_FILENAME, &record)?;
+    Ok(record)
 }
 
 /// Saves an existing ML-DSA protected key record to disk under `MLDSA_PRIVATE_KEY_FILENAME`.

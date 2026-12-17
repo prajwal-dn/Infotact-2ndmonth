@@ -1,6 +1,6 @@
 # QuantumVault Encrypted File Format
 
-**Status:** Draft — proposed format, not implemented
+**Status:** Implemented layouts in sections 14–21 are authoritative. Fresh Linux-mounted acceptance passed on Kali on 2026-12-17.
 **Format Version:** 1
 **Encryption:** AES-256-GCM
 **Nonce Size:** 96 bits
@@ -8,8 +8,7 @@
 
 ## 1. Purpose
 
-This document defines the proposed on-disk representation of
-encrypted QuantumVault file data.
+This document describes the on-disk representation of encrypted QuantumVault file data.
 
 The format supports independently authenticated chunks,
 persistent key metadata, and recovery after crashes.
@@ -21,14 +20,11 @@ Each file receives a unique 256-bit Data Encryption Key (DEK).
 File contents are divided into chunks. Each chunk is encrypted
 independently using AES-256-GCM.
 
-ML-KEM-768 establishes shared secret material used in the
-vault key hierarchy. It does not encrypt file contents.
-
-HKDF-SHA-256 derives vault key material. The vault key protects
-per-file DEKs.
-
-ML-DSA-65 may sign selected manifest or identity objects.
-It does not replace AES-GCM authentication.
+Argon2id derives password-based material for vault unlock. HKDF-SHA-256
+derives the manifest key and a DEK-wrapping key from the ML-KEM-768 shared
+secret. AES-256-GCM encrypts and authenticates file chunks and key records.
+ML-DSA-65 signs a domain-separated digest of each encrypted `.qvlt` record;
+the signature is checked before AES-GCM decryption.
 
 ## 3. Nonce Construction
 
@@ -85,9 +81,9 @@ AAD must use a deterministic, unambiguous binary encoding.
 Changing any authenticated field must cause authentication
 verification to fail.
 
-## 6. Proposed File Header
+## 6. Original Header Proposal (Superseded)
 
-The proposed logical header contains:
+The original logical-header proposal below is superseded by the implemented `.qvlt` format in section 17. Wrapped DEK data is stored in the separate `.qvdk` record.
 
 | Field | Size | Description |
 |---|---:|---|
@@ -103,7 +99,7 @@ All integer fields must use a documented byte order.
 The implementation must define and test that encoding before
 the format is considered stable.
 
-## 7. Proposed Chunk Record
+## 7. Original Chunk Proposal (Superseded)
 
 Each chunk record contains:
 
@@ -147,8 +143,8 @@ The implementation must persist enough information to recover:
 - Durable nonce counter reservation state.
 - Required manifest and integrity metadata.
 
-The ML-KEM encapsulation ciphertext and protected private-key
-material must also be persisted through the key manager.
+The ML-KEM encapsulation ciphertext and password-protected private-key
+material are persisted through the key manager. See section 21.
 
 ## 10. Security Requirements
 
@@ -160,9 +156,9 @@ material must also be persisted through the key manager.
 - Never store plaintext file contents in the backing store.
 - Never log passwords, private keys, shared secrets, or DEKs.
 
-## 11. Implementation Gate
+## 11. Original Implementation Gate (Superseded)
 
-Writable FUSE operations must remain disabled until:
+The original gate required writable FUSE operations to remain disabled until:
 
 - The binary encoding is finalized.
 - DEK wrapping and recovery work.
@@ -380,7 +376,7 @@ AAD = "QuantumVault/file-chunk/"
 
 ## 18. Vault Metadata (`.qvvt`) & Authenticated Manifest (`.qvmf`) [Implemented]
 
-Milestone 1 (`src/vault/mod.rs`) implements vault identity initialization, password-based Argon2id/HKDF-SHA-256 unlock, and AES-256-GCM authenticated manifest persistence. Encrypted FUSE reads/writes remain unimplemented.
+`src/vault/mod.rs` implements vault identity initialization, password-based Argon2id/HKDF-SHA-256 unlock, and AES-256-GCM authenticated manifest persistence. Encrypted FUSE reads/writes are connected through `EncryptedQuantumVaultFs`; fresh Linux mount/remount validation passed on Kali on 2026-12-17.
 
 ### 18.1 Vault Header Record (`vault.qvvt`, 50 bytes fixed)
 
@@ -423,3 +419,54 @@ Milestone 2 stores encrypted vault artifacts using opaque 32-character lowercase
 - `<file_id_hex>.qvdk` — Wrapped per-file 256-bit DEK.
 - `<file_id_hex>.qvnc` (+ `<file_id_hex>.qvnc.lock`) — Per-file `NonceDomain::FileChunk` counter state.
 - `<file_id_hex>.qvlt` (+ `<file_id_hex>.qvlt.lock`) — Chunked AES-256-GCM encrypted file contents.
+
+## 20. Hierarchical FUSE Directory Entries [Implemented]
+
+`EncryptedQuantumVaultFs` persists hierarchy using the existing encrypted
+manifest rather than creating plaintext directory names in the backing
+directory. A manifest entry name encodes a version prefix (`qvfs1-`), node
+kind (`d` or `f`), parent inode in decimal, and the UTF-8 child name as
+lowercase hexadecimal bytes. The manifest record authenticates the mapping
+from that internal name to the stable inode and opaque file ID. On unlock,
+the filesystem decodes each mapping, validates parent directory references,
+and rebuilds `(parent inode, child name) -> inode` lookup state.
+
+Directory entries have the same opaque `.qvdk`, `.qvnc`, and `.qvlt`
+records as files. The decrypted directory marker payload is 52 bytes:
+`QVDIR1` (6 bytes), mode (u16 BE), uid (u32 BE), gid (u32 BE), followed by
+three timestamps (atime, mtime, ctime), each encoded as seconds (u64 BE)
+and nanoseconds (u32 BE) since the Unix epoch. The payload itself is
+encrypted and authenticated as a `.qvlt` record. Regular-file POSIX
+attributes are not persisted in the manifest and are reconstructed with
+defaults after remount.
+
+## 21. Post-quantum key state and file signatures [Implemented]
+
+### 21.1 ML-KEM state (`mlkem_state.qvkm`)
+
+The fixed-size record contains `QVK1`, a big-endian `u16` version (`1`),
+the 16-byte vault ID, the 1184-byte ML-KEM-768 public key, and its 1088-byte
+encapsulation ciphertext. The matching 2400-byte private key is persisted in
+`mlkem_private_key.qvpk`, protected with password-derived AES-256-GCM. Unlock
+decapsulates the ciphertext and derives the DEK-wrapping key with HKDF-SHA-256
+using the vault ID as salt and the `DekWrapping` purpose label.
+
+### 21.2 ML-DSA public and private keys
+
+The 1952-byte verification key is stored in `mldsa_public.qvdp`. The matching
+4032-byte signing key is stored in `mldsa_private_key.qvpk`, protected with a
+separate password-derived key purpose and AES-256-GCM. New vaults create both
+keypairs during initialization. Existing empty legacy vaults can add the key
+records with `quantumvault keygen`; non-empty legacy vault migration is not
+implemented.
+
+### 21.3 Detached encrypted-file signature (`<file_id>.qvsg`)
+
+The signature record is `QVSG`, a big-endian `u16` version (`1`), the 16-byte
+vault ID, the 16-byte file ID, and a 3309-byte ML-DSA-65 signature. The signed
+message is the domain string `QuantumVault/v1/ML-DSA-65/encrypted-file`,
+followed by vault ID, file ID, and SHA-256 of the complete encrypted `.qvlt`
+record. The digest is computed in bounded memory while streaming. Reads verify
+this record before attempting decryption; missing, malformed, or invalid
+signatures fail closed. A crash between replacing `.qvlt` and `.qvsg` can make
+the file unavailable, but cannot cause unsigned plaintext to be returned.

@@ -1,6 +1,6 @@
 # QuantumVault Build Plan
 
-**Status:** Proposed implementation roadmap
+**Status:** Historical implementation roadmap; Linux FUSE acceptance passed on Kali on 2026-12-17. See the as-built architecture and API contract for current behavior.
 **Version:** 0.1
 
 ## Phase 1: Foundation

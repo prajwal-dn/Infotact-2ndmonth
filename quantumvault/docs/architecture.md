@@ -1,146 +1,71 @@
 # QuantumVault Architecture
 
-## 1. Project Goal
+## Purpose
 
-QuantumVault is a Linux virtual filesystem prototype that
-aims to provide transparent file encryption using
-post-quantum cryptographic key establishment.
+QuantumVault is an educational Linux FUSE prototype for transparent encryption at rest. The mount binary unlocks a vault, constructs `EncryptedQuantumVaultFs`, and serves filesystem operations through the encrypted backing-store adapter. The old in-memory `QuantumVaultFs` remains for its original tests; it is not used by the mount binary.
 
-## 2. Technology Stack
+## Components
 
-- Rust: Core filesystem and application logic.
-- FUSE: Userspace filesystem interface.
-- liboqs: Post-quantum cryptographic operations through
-  a narrow C/Rust FFI boundary.
-- ML-KEM-768: Post-quantum key establishment.
-- ML-DSA-65: Post-quantum digital signatures.
-- Argon2id: Password-based key protection.
-- HKDF-SHA-256: Key derivation.
-- AES-256-GCM: Authenticated file encryption.
+```mermaid
+flowchart LR
+  App[Application] --> Fuse[FUSE]
+  Fuse --> Fs[EncryptedQuantumVaultFs]
+  Fs --> Adapter[EncryptedBackingStore]
+  Adapter --> Manifest[Encrypted authenticated manifest]
+  Adapter --> Data[Opaque encrypted file and directory records]
+  Password --> Argon[Argon2id]
+  Argon --> HKDF[HKDF-SHA-256]
+  HKDF --> Manifest
+  KEM[ML-KEM-768 encapsulation] -->|shared secret| Wrap[HKDF DEK wrapping key]
+  Wrap --> DEK[Per-file DEK]
+  DEK[Per-file DEK] --> AES[AES-256-GCM chunk encryption]
+  AES --> Data
+  Data --> Digest[SHA-256 encrypted record digest]
+  Digest --> DSA[ML-DSA-65 signature]
+  DSA --> Data
+  Counter[Persistent nonce state] --> AES
+```
 
-## 3. Module Architecture
+`src/filesystem/encrypted.rs` owns in-memory inode/name indexes, FUSE attributes, open handles, and pending dirty file buffers. `src/filesystem/backing_store.rs` maps manifest records to opaque file IDs and delegates DEK wrapping, nonce allocation, encrypted file records, and atomic replacement. Directory entries are encoded into authenticated manifest names with parent inode IDs; directory attributes are stored in encrypted marker files. On unlock, both indexes are rebuilt from the decrypted manifest and directory metadata records.
 
-- filesystem: FUSE operations and transparent file access.
-- crypto: Cryptographic primitives and liboqs integration.
-- key_manager: Vault keys, key derivation and key lifecycle.
-- storage: Encrypted file records and metadata persistence.
-- cli: Vault initialization and mount management.
+## Key and data flow
 
-## 4. Cryptographic Key Hierarchy
+1. New-vault initialization creates ML-KEM-768 and ML-DSA-65 keypairs. The private keys are protected in separate `.qvpk` records using password-derived AES-256-GCM keys. The ML-KEM public key and encapsulation ciphertext are stored in `mlkem_state.qvkm`; the ML-DSA public key is stored in `mldsa_public.qvdp`.
+2. Unlock derives password key material with Argon2id and purpose-separated subkeys with HKDF-SHA-256. The derived manifest key authenticates/decrypts `manifest.qvmf`. ML-KEM decapsulation recovers the shared secret and HKDF derives the DEK-wrapping key.
+3. Each regular file gets its own random DEK, wrapped under that KEM-derived key and stored as `.qvdk`.
+4. File content is encrypted in chunks with AES-256-GCM. AAD binds format version, vault ID, file ID, chunk size/index, plaintext length, and final-chunk state.
+5. Per-file nonce counters are durably advanced before encryption. The backing-store snapshot path reserves the known number of chunk nonces in one atomic metadata update. A crash can waste reserved values; they are never reused.
+6. A FUSE write edits an in-memory dirty buffer. `flush`, `fsync`, `release`, and the FUSE `destroy` callback encrypt the complete file to a restrictive temporary record, sync it, and atomically replace the old ciphertext. `Drop` retries remaining commits. The mount process checks the final shutdown result and exits unsuccessfully if dirty data could not be committed.
+7. On commit, the backing store signs a domain-separated SHA-256 digest of the encrypted `.qvlt` bytes, bound to the vault ID and file ID, and atomically persists a `.qvsg` signature record.
+8. Reads verify the ML-DSA signature before AES-GCM decryption, then decrypt and authenticate the complete encrypted record into a secret buffer before FUSE returns requested bytes.
 
-1. A user password is processed using Argon2id.
-2. The derived protection key protects the ML-KEM private key.
-3. ML-KEM decapsulation recovers the shared secret using
-   persisted encapsulation ciphertext.
-4. HKDF-SHA-256 derives vault key material.
-5. The vault key protects per-file Data Encryption Keys (DEKs).
-6. Each file uses its own DEK for AES-256-GCM encryption.
+## Algorithms and actual role
 
-ML-DSA identity keys are separate from ML-KEM keys and
-must be protected independently.
+- **Argon2id** derives password-based material for vault unlock.
+- **HKDF-SHA-256** derives purpose-separated vault keys.
+- **AES-256-GCM** protects manifest records, wrapped DEKs, directory metadata, and file chunks.
+- **ML-KEM-768** is used through length-checked liboqs FFI for vault key establishment. Its shared secret derives the DEK-wrapping key; AES-GCM still encrypts file data.
+- **ML-DSA-65** is used through liboqs FFI to sign encrypted record digests and verify them before returning plaintext. It does not sign the manifest.
+- Legacy vaults without PQC key records use their original password-derived wrapping key and have no ML-DSA signatures. Empty legacy vaults can be upgraded; non-empty vault migration is not implemented.
 
-## 5. File Encryption
+## FUSE operations and limits
 
-- Files are divided into independently authenticated chunks.
-- AES-256-GCM encrypts and authenticates each chunk.
-- Each file has a unique DEK.
-- Nonces use a per-file prefix and monotonically increasing counter.
-- Counter values must be durably reserved before encryption.
-- Vault ID, file ID, format version, chunk index and plaintext
-  length are authenticated as associated data (AAD).
+Implemented callbacks include lookup, getattr, readdir, open, create, read, write, flush, fsync, release, setattr/truncate, unlink, mkdir, rmdir, and rename. Rename rejects an existing destination and unsupported flags. The filesystem uses a single mounted root directory, supports nested directories, and does not implement full POSIX semantics such as symlinks, hard links, broad xattrs, or persistent file ownership/mode/timestamp metadata. Directory attributes are persisted encrypted; regular-file attributes are recreated with defaults on remount.
 
-The same nonce must never be reused with the same DEK.
+Writes buffer full file contents in memory and replace the whole encrypted record at commit. This avoids quadratic encrypt-and-replace work for each small FUSE write callback, but memory and final commit cost remain proportional to file size. A process crash before pending dirty data is committed can lose those writes. A failure syncing the parent directory after atomic rename has an ambiguous result: the new valid ciphertext may already be published even though the operation reports failure.
 
-## 6. Persistence and Recovery
+## Security boundaries and recovery
 
-The storage layer must persist:
-- Vault metadata and identity.
-- ML-KEM encapsulation ciphertext.
-- Protected ML-KEM private-key material.
-- Wrapped per-file DEKs.
-- File metadata and encrypted chunks.
-- Nonce counter reservation state.
+- No plaintext staging file is created in the vault backing directory.
+- ML-DSA signature and AES-GCM authentication failures fail closed; FUSE read returns no requested plaintext until the signature and all chunks authenticate.
+- Missing DEKs or nonce state fail closed. Nonce state must never be recreated for an existing file.
+- Atomic ciphertext replacement preserves the previous ciphertext on failure before rename.
+- Manifest revision checks detect concurrent stale writers, and a mount lock restricts the vault to one active FUSE mount.
+- There is no trusted external rollback anchor. An attacker able to restore the entire vault directory to an older consistent snapshot can roll back manifest and nonce state together.
+- Nonce-state records currently use an unkeyed SHA-256 checksum. This catches accidental corruption but an attacker with backing-store write access can alter a counter and recompute the checksum; keyed nonce-state authentication is not implemented.
+- Passwords, DEKs, and plaintext buffers are zeroized where implemented, though process memory and swap remain outside this prototype's control.
+- This project has not had an independent security audit and is not certified for production use.
 
-Counter state must survive restarts and remounts.
-If counter state cannot be trusted, encrypted writes must fail closed.
+## Validation status
 
-Full backing-store rollback detection requires a trusted external
-anchor or equivalent mechanism. This protection is not currently
-implemented and must not be claimed.
-
-## 7. Digital Signatures
-
-ML-DSA-65 is intended for signing selected manifest or identity
-objects.
-
-Signatures do not replace AES-GCM authenticated encryption.
-
-ML-KEM and ML-DSA keypairs must remain separate.
-
-## 8. Security Boundaries
-
-- Passwords, private keys, shared secrets and plaintext DEKs
-  must never be logged.
-- Sensitive buffers should be zeroized where practical.
-- Authentication failures must not return unauthenticated plaintext.
-- Malformed or unsupported encrypted records must be rejected.
-- Writable filesystem operations must remain disabled until
-  encryption, nonce allocation, persistence and recovery are
-  implemented and tested.
-
-## 9. Current Implementation Status
-
-Implemented:
-- Rust Cargo project and modular architecture.
-- Writable in-memory FUSE filesystem MVP.
-- File creation, reading, writing, appending, truncating and deletion.
-- Directory listing and basic file operations.
-- liboqs 0.16.0 integration using a C/Rust FFI boundary.
-- ML-KEM-768 C and Rust FFI self-tests.
-- ML-DSA-65 C and Rust FFI self-tests.
-- ML-KEM shared-secret equality verification.
-- ML-DSA signature verification and altered-message rejection.
-- Argon2id password-key derivation foundation.
-- OS-backed random byte and password-salt generation.
-- SecretBytes wrapper with zeroization on drop and redacted debug formatting.
-- HKDF-SHA-256 purpose-separated subkey derivation.
-- AES-256-GCM authenticated private-key protection (`protect_private_key`, `unprotect_private_key`).
-- Binary serialization and deserialization for protected private-key records (`.qvpk`).
-- Persistent key storage and recovery with atomic replacement (`save_protected_key_record`, `recover_private_key`, etc.).
-- Purpose separation between ML-KEM and ML-DSA private key protection.
-- Persistent, concurrency-safe AES-256-GCM nonce allocation (`src/nonce/mod.rs`, `.qvnc` format) with domain separation (`DekWrapping`, `FileChunk`), SHA-256 metadata integrity checks, and crash-safe write-ahead atomic persistence.
-- Per-file 256-bit DEK generation, AES-256-GCM wrapping/unwrapping, and atomic `.qvdk` persistence/recovery (`src/dek/mod.rs`) integrated with `NonceDomain::DekWrapping` and `KeyPurpose::DekWrapping`.
-- Streaming chunked AES-256-GCM file encryption and decryption (`src/file_crypto/mod.rs`, `.qvlt` format) using per-file `DataEncryptionKey`s, `NonceDomain::FileChunk` persistent nonces, per-chunk AAD binding, bounded chunk sizes (`4 KiB..=16 MiB`), and atomic temporary-file publication with cleanup on failure.
-- Vault initialization, Argon2id/HKDF-SHA-256 unlock, locking, and AES-256-GCM authenticated manifest persistence (`src/vault/mod.rs`, `.qvvt` and `.qvmf` formats) with cross-process `flock` locking and revision conflict detection.
-- Standalone encrypted backing-store adapter (`src/filesystem/backing_store.rs`) using opaque `file_id` filenames, in-memory `.qvlt` encryption/decryption into `SecretBytes`, monotonic `.qvnc` nonces, and deferred open-handle cleanup (not yet wired to `QuantumVaultFs` FUSE operations).
-- Atomic metadata file replacement with file and directory synchronization.
-- Restrictive 0600 permissions for newly created metadata and key records.
-- Comprehensive unit test suite covering crypto, key management, recovery, persistent nonce allocation, DEK wrapping/recovery, concurrency, crash injection, tampering, and filesystem.
-- Architecture, API contract, encrypted file-format and key-management documentation.
-
-Not yet implemented:
-- Complete production key-management APIs and vault lifecycle (vault unlock/lock).
-- Persisted Argon2 parameters for global vault unlock workflow.
-- Integration of ML-KEM shared-secret recovery into the vault key hierarchy.
-- Production vault master-key initialization and integration.
-- AES-256-GCM file chunk encryption and decryption.
-- Persistent encrypted file records and end-to-end filesystem crash recovery.
-- External rollback protection anchor for backing-store snapshots.
-- Encrypted FUSE writes (remain disabled).
-
-The current Argon2id and HKDF functions are foundational primitives;
-they do not yet implement the complete vault key hierarchy.
-The atomic metadata helper does not provide encrypted storage or
-rollback protection.
-
-The current FUSE filesystem MVP is in-memory and does not
-provide persistent encrypted file storage.
-
-The cryptographic FFI functions are self-tests, not production
-key-management or file-encryption APIs.
-
-## 10. Project Scope
-
-QuantumVault is an educational internship prototype.
-It has not been independently audited or certified for
-production use.
+The source contains unit and regression tests for crypto records, PQC key round trips, signature tampering, nonce persistence, encrypted filesystem mutations, directory hierarchy remounts, and fragmented large writes. Fresh Linux FUSE mount/remount acceptance passed on Kali on 2026-12-17 with FUSE 3 and liboqs. A Windows build or test result does not validate Linux FUSE behavior.

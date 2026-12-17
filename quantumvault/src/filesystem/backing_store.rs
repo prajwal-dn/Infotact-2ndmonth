@@ -5,8 +5,8 @@
 //!
 //! # Security Boundaries
 //!
-//! - Milestone 2 provides the standalone backing-store adapter only; `QuantumVaultFs`
-//!   FUSE operations are not wired to this adapter yet.
+//! - `EncryptedQuantumVaultFs` and the mount binary use this adapter for encrypted
+//!   file persistence. Linux-mounted acceptance testing is still required.
 //! - Plaintext is never written to temporary or staging files on disk; encryption
 //!   streams from memory directly into `0o600` `.qvlt` temp files and decryption
 //!   streams into `SecretBytes` in memory (zeroized on drop).
@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Cursor};
+use std::io::{self, BufReader, Cursor, Read};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
@@ -25,11 +25,13 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::dek::{DataEncryptionKey, DekError, generate_and_save_file_dek, load_and_unwrap_dek};
 use crate::file_crypto::{
-    DEFAULT_CHUNK_SIZE, FileCryptoError, QvltHeader, decrypt_stream, encrypt_stream,
+    DEFAULT_CHUNK_SIZE, FileCryptoError, QvltHeader, decrypt_stream,
+    encrypt_stream_with_nonce_count,
 };
 use crate::key_manager::SecretBytes;
 use crate::nonce::{AtomicFilePersistence, NonceAllocator, NonceDomain, NonceError};
@@ -37,6 +39,15 @@ use crate::storage;
 use crate::vault::{FIRST_REGULAR_INO, ManifestEntry, VaultError, VaultPersistence, VaultSession};
 
 pub const DEK_WRAPPING_NONCE_FILENAME: &str = "dek_wrapping.qvnc";
+
+/// Plaintext that has passed complete signature and AEAD verification, paired
+/// with the backing-record digests that identify the authenticated snapshot.
+/// The plaintext is zeroized (and best-effort mlocked) when the open handle drops.
+pub(crate) struct AuthenticatedFileSnapshot {
+    pub(crate) plaintext: SecretBytes,
+    encrypted_digest: [u8; 32],
+    wrapped_dek_digest: [u8; 32],
+}
 
 /// Formats a 16-byte `file_id` into an opaque 32-character lowercase hex name.
 pub fn file_id_hex(file_id: &[u8; 16]) -> String {
@@ -53,6 +64,10 @@ fn qvnc_filename(file_id: &[u8; 16]) -> String {
 
 fn qvlt_filename(file_id: &[u8; 16]) -> String {
     format!("{}.qvlt", file_id_hex(file_id))
+}
+
+fn signature_filename(file_id: &[u8; 16]) -> String {
+    format!("{}.qvsg", file_id_hex(file_id))
 }
 
 fn validate_non_zero_file_id(file_id: &[u8; 16]) -> Result<(), BackingStoreError> {
@@ -259,6 +274,10 @@ impl EncryptedBackingStore {
                 file_id,
             )?;
 
+            if session.pqc_enabled() {
+                write_file_signature(&self.vault_dir, file_id, vault_id, session)?;
+            }
+
             Ok(())
         })();
 
@@ -304,7 +323,7 @@ impl EncryptedBackingStore {
             NonceDomain::FileChunk,
         )?;
 
-        encrypt_bytes_atomically(
+        let header = encrypt_bytes_atomically(
             &self.vault_dir,
             &qvlt_filename(&file_id),
             plaintext,
@@ -312,7 +331,11 @@ impl EncryptedBackingStore {
             &chunk_alloc,
             vault_id,
             file_id,
-        )
+        )?;
+        if session.pqc_enabled() {
+            write_file_signature(&self.vault_dir, file_id, vault_id, session)?;
+        }
+        Ok(header)
     }
 
     /// Resolves `name` via the manifest and writes `plaintext` atomically.
@@ -338,6 +361,10 @@ impl EncryptedBackingStore {
         let vault_id = session.vault_id();
 
         let _lock = acquire_file_op_lock(&self.vault_dir, &qvlt_filename(&file_id))?;
+
+        if session.pqc_enabled() {
+            verify_file_signature(&self.vault_dir, file_id, session.vault_id(), session)?;
+        }
 
         let dek = load_and_unwrap_dek(
             &self.vault_dir,
@@ -365,6 +392,94 @@ impl EncryptedBackingStore {
         }
 
         Ok(SecretBytes::new(plaintext))
+    }
+
+    /// Authenticates and decrypts a whole file while capturing the backing
+    /// record identity for safe reuse by the FUSE open-handle cache.
+    pub(crate) fn read_file_snapshot<P: VaultPersistence>(
+        &self,
+        session: &VaultSession<P>,
+        file_id: [u8; 16],
+    ) -> Result<AuthenticatedFileSnapshot, BackingStoreError> {
+        validate_non_zero_file_id(&file_id)?;
+        let wrapping_key = session.dek_wrapping_key()?;
+        let vault_id = session.vault_id();
+        let _lock = acquire_file_op_lock(&self.vault_dir, &qvlt_filename(&file_id))?;
+
+        let qvlt_path = self.vault_dir.join(qvlt_filename(&file_id));
+        let encrypted_digest = if session.pqc_enabled() {
+            verify_file_signature(&self.vault_dir, file_id, vault_id, session)?
+        } else {
+            digest_encrypted_file(&qvlt_path).map_err(|error| match error {
+                BackingStoreError::Io(io_error) if io_error.kind() == io::ErrorKind::NotFound => {
+                    BackingStoreError::MissingEncryptedFile
+                }
+                other => other,
+            })?
+        };
+        let wrapped_dek_record = fs::read(self.vault_dir.join(qvdk_filename(&file_id)))?;
+        let wrapped_dek_digest = Sha256::digest(&wrapped_dek_record).into();
+
+        let dek = load_and_unwrap_dek(
+            &self.vault_dir,
+            &qvdk_filename(&file_id),
+            wrapping_key,
+            &vault_id,
+            &file_id,
+            &wrapping_key.key_id(),
+        )?;
+        let file = File::open(&qvlt_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                BackingStoreError::MissingEncryptedFile
+            } else {
+                BackingStoreError::Io(error)
+            }
+        })?;
+        let mut plaintext = Vec::new();
+        if let Err(error) = decrypt_stream(
+            &mut BufReader::new(file),
+            &mut plaintext,
+            &dek,
+            &vault_id,
+            &file_id,
+        ) {
+            plaintext.zeroize();
+            return Err(BackingStoreError::FileCrypto(error));
+        }
+
+        Ok(AuthenticatedFileSnapshot {
+            plaintext: SecretBytes::new(plaintext),
+            encrypted_digest,
+            wrapped_dek_digest,
+        })
+    }
+
+    /// Rechecks the signature and backing-record identity before a cached
+    /// authenticated plaintext slice is returned to a FUSE caller.
+    pub(crate) fn validate_file_snapshot<P: VaultPersistence>(
+        &self,
+        session: &VaultSession<P>,
+        file_id: [u8; 16],
+        snapshot: &AuthenticatedFileSnapshot,
+    ) -> Result<(), BackingStoreError> {
+        validate_non_zero_file_id(&file_id)?;
+        let _lock = acquire_file_op_lock(&self.vault_dir, &qvlt_filename(&file_id))?;
+        let vault_id = session.vault_id();
+        let qvlt_path = self.vault_dir.join(qvlt_filename(&file_id));
+        let current_encrypted_digest = if session.pqc_enabled() {
+            verify_file_signature(&self.vault_dir, file_id, vault_id, session)?
+        } else {
+            digest_encrypted_file(&qvlt_path)?
+        };
+        if current_encrypted_digest != snapshot.encrypted_digest {
+            return Err(BackingStoreError::FileChanged);
+        }
+        let current_wrapped_dek = fs::read(self.vault_dir.join(qvdk_filename(&file_id)))?;
+        let current_wrapped_dek_digest: [u8; 32] = Sha256::digest(&current_wrapped_dek).into();
+        if current_wrapped_dek_digest != snapshot.wrapped_dek_digest {
+            return Err(BackingStoreError::FileChanged);
+        }
+        Ok(())
     }
 
     /// Resolves `name` via the manifest and reads its authenticated plaintext into `SecretBytes`.
@@ -493,12 +608,104 @@ impl EncryptedBackingStore {
         let qvlt = qvlt_filename(file_id);
         let qvnc = qvnc_filename(file_id);
         let qvdk = qvdk_filename(file_id);
+        let qvsg = signature_filename(file_id);
         let _ = fs::remove_file(self.vault_dir.join(&qvlt));
+        let _ = fs::remove_file(self.vault_dir.join(&qvsg));
         let _ = fs::remove_file(self.vault_dir.join(&qvdk));
         let _ = fs::remove_file(self.vault_dir.join(&qvnc));
         let _ = fs::remove_file(self.vault_dir.join(format!("{qvnc}.lock")));
         let _ = fs::remove_file(self.vault_dir.join(format!("{qvlt}.lock")));
     }
+}
+
+const SIGNATURE_MAGIC: &[u8; 4] = b"QVSG";
+const SIGNATURE_HEADER_LEN: usize = 4 + 2 + 16 + 16;
+
+fn signature_message(
+    vault_id: &[u8; 16],
+    file_id: &[u8; 16],
+    ciphertext_digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(32 + 16 + 16 + 32);
+    message.extend_from_slice(b"QuantumVault/v1/ML-DSA-65/encrypted-file");
+    message.extend_from_slice(vault_id);
+    message.extend_from_slice(file_id);
+    message.extend_from_slice(ciphertext_digest);
+    message
+}
+
+fn digest_encrypted_file(path: &Path) -> Result<[u8; 32], BackingStoreError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn write_file_signature<P: VaultPersistence>(
+    vault_dir: &Path,
+    file_id: [u8; 16],
+    vault_id: [u8; 16],
+    session: &VaultSession<P>,
+) -> Result<(), BackingStoreError> {
+    let digest = digest_encrypted_file(&vault_dir.join(qvlt_filename(&file_id)))?;
+    let message = signature_message(&vault_id, &file_id, &digest);
+    let signature = crate::crypto::mldsa65_sign(&message, session.mldsa_private_key()?)
+        .map_err(|error| BackingStoreError::Signature(error.to_owned()))?;
+    if signature.len() != crate::crypto::MLDSA65_SIGNATURE_LEN {
+        return Err(BackingStoreError::Signature(
+            "unexpected ML-DSA signature size".to_owned(),
+        ));
+    }
+    let mut record = Vec::with_capacity(SIGNATURE_HEADER_LEN + signature.len());
+    record.extend_from_slice(SIGNATURE_MAGIC);
+    record.extend_from_slice(&1_u16.to_be_bytes());
+    record.extend_from_slice(&vault_id);
+    record.extend_from_slice(&file_id);
+    record.extend_from_slice(&signature);
+    storage::atomic_write(vault_dir, &signature_filename(&file_id), &record)?;
+    Ok(())
+}
+
+fn verify_file_signature<P: VaultPersistence>(
+    vault_dir: &Path,
+    file_id: [u8; 16],
+    vault_id: [u8; 16],
+    session: &VaultSession<P>,
+) -> Result<[u8; 32], BackingStoreError> {
+    let record = fs::read(vault_dir.join(signature_filename(&file_id))).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            BackingStoreError::Signature("signature record is missing".to_owned())
+        } else {
+            BackingStoreError::Io(error)
+        }
+    })?;
+    let expected_len = SIGNATURE_HEADER_LEN + crate::crypto::MLDSA65_SIGNATURE_LEN;
+    if record.len() != expected_len
+        || &record[..4] != SIGNATURE_MAGIC
+        || u16::from_be_bytes([record[4], record[5]]) != 1
+        || record[6..22] != vault_id
+        || record[22..38] != file_id
+    {
+        return Err(BackingStoreError::Signature(
+            "invalid signature record metadata".to_owned(),
+        ));
+    }
+    let digest = digest_encrypted_file(&vault_dir.join(qvlt_filename(&file_id)))?;
+    let message = signature_message(&vault_id, &file_id, &digest);
+    crate::crypto::mldsa65_verify(
+        &message,
+        &record[SIGNATURE_HEADER_LEN..],
+        session.mldsa_public_key()?,
+    )
+    .map_err(|error| BackingStoreError::Signature(error.to_owned()))?;
+    Ok(digest)
 }
 
 /// Streams `plaintext` from memory into a `0o600` temp file via `encrypt_stream`,
@@ -513,11 +720,14 @@ fn encrypt_bytes_atomically(
     file_id: [u8; 16],
 ) -> Result<QvltHeader, BackingStoreError> {
     storage::validate_filename(filename).map_err(BackingStoreError::Io)?;
+    let chunk_count = plaintext.len().div_ceil(DEFAULT_CHUNK_SIZE as usize).max(1);
+    let nonce_count = u64::try_from(chunk_count)
+        .map_err(|_| BackingStoreError::Io(io::Error::from(io::ErrorKind::FileTooLarge)))?;
     let (temp_path, mut temp_file) = storage::create_temp_file(vault_dir)?;
 
     let write_res = (|| -> Result<QvltHeader, BackingStoreError> {
         let mut reader = Cursor::new(plaintext);
-        let header = encrypt_stream(
+        let header = encrypt_stream_with_nonce_count(
             &mut reader,
             &mut temp_file,
             dek,
@@ -525,6 +735,7 @@ fn encrypt_bytes_atomically(
             vault_id,
             file_id,
             DEFAULT_CHUNK_SIZE,
+            nonce_count,
         )?;
         temp_file.sync_all()?;
         drop(temp_file);
@@ -554,6 +765,8 @@ pub enum BackingStoreError {
     Dek(DekError),
     Nonce(NonceError),
     FileCrypto(FileCryptoError),
+    Signature(String),
+    FileChanged,
     Io(io::Error),
 }
 
@@ -599,6 +812,8 @@ impl fmt::Display for BackingStoreError {
             Self::Dek(e) => write!(f, "DEK error: {e}"),
             Self::Nonce(e) => write!(f, "nonce error: {e}"),
             Self::FileCrypto(e) => write!(f, "file crypto error: {e}"),
+            Self::Signature(e) => write!(f, "file signature error: {e}"),
+            Self::FileChanged => write!(f, "encrypted backing record changed after authentication"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }
@@ -660,6 +875,7 @@ mod tests {
         assert!(dir.join(qvdk_filename(&entry.file_id)).exists());
         assert!(dir.join(qvnc_filename(&entry.file_id)).exists());
         assert!(dir.join(qvlt_filename(&entry.file_id)).exists());
+        assert!(dir.join(signature_filename(&entry.file_id)).exists());
 
         // Confirm plaintext never appears in any backing-store file
         for file_entry in fs::read_dir(&dir).unwrap() {
@@ -741,11 +957,85 @@ mod tests {
         fs::write(&qvlt_path, &bytes).unwrap();
 
         let err = store.read_file(&session, entry.file_id).unwrap_err();
+        assert!(matches!(err, BackingStoreError::Signature(_)));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn modified_signature_is_rejected_before_plaintext_is_returned() {
+        let dir = temp_dir();
+        let mut session = VaultSession::init(&dir, b"tampered-signature-pass").unwrap();
+        let store = EncryptedBackingStore::new(&dir).unwrap();
+        let entry = store.create_file(&mut session, "signed.txt").unwrap();
+        store
+            .write_file(&session, entry.file_id, b"signature guarded payload")
+            .unwrap();
+
+        let signature_path = dir.join(signature_filename(&entry.file_id));
+        let mut signature = fs::read(&signature_path).unwrap();
+        *signature.last_mut().unwrap() ^= 0x01;
+        fs::write(&signature_path, signature).unwrap();
+
+        let err = store.read_file(&session, entry.file_id).unwrap_err();
+        assert!(matches!(err, BackingStoreError::Signature(_)));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn authenticated_snapshot_rechecks_signature_before_cached_plaintext() {
+        let dir = temp_dir();
+        let mut session = VaultSession::init(&dir, b"snapshot-signature-pass").unwrap();
+        let store = EncryptedBackingStore::new(&dir).unwrap();
+        let entry = store.create_file(&mut session, "cached.txt").unwrap();
+        store
+            .write_file(&session, entry.file_id, b"authenticated cache")
+            .unwrap();
+        let snapshot = store.read_file_snapshot(&session, entry.file_id).unwrap();
+        assert_eq!(snapshot.plaintext.expose(), b"authenticated cache");
+        store
+            .validate_file_snapshot(&session, entry.file_id, &snapshot)
+            .unwrap();
+
+        let signature_path = dir.join(signature_filename(&entry.file_id));
+        let mut signature = fs::read(&signature_path).unwrap();
+        *signature.last_mut().unwrap() ^= 0x01;
+        fs::write(&signature_path, signature).unwrap();
+        let error = store
+            .validate_file_snapshot(&session, entry.file_id, &snapshot)
+            .unwrap_err();
+        assert!(matches!(error, BackingStoreError::Signature(_)));
+
+        drop(snapshot);
+        drop(store);
+        drop(session);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn authenticated_snapshot_rejects_changed_wrapped_dek() {
+        let dir = temp_dir();
+        let mut session = VaultSession::init(&dir, b"snapshot-dek-pass").unwrap();
+        let store = EncryptedBackingStore::new(&dir).unwrap();
+        let entry = store.create_file(&mut session, "cached.txt").unwrap();
+        store
+            .write_file(&session, entry.file_id, b"authenticated cache")
+            .unwrap();
+        let snapshot = store.read_file_snapshot(&session, entry.file_id).unwrap();
+
+        let dek_path = dir.join(qvdk_filename(&entry.file_id));
+        let mut wrapped_dek = fs::read(&dek_path).unwrap();
+        *wrapped_dek.last_mut().unwrap() ^= 0x01;
+        fs::write(&dek_path, wrapped_dek).unwrap();
         assert!(matches!(
-            err,
-            BackingStoreError::FileCrypto(FileCryptoError::Authentication)
+            store.validate_file_snapshot(&session, entry.file_id, &snapshot),
+            Err(BackingStoreError::FileChanged)
         ));
 
+        drop(snapshot);
+        drop(store);
+        drop(session);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -805,15 +1095,26 @@ mod tests {
 
         let entry = store.create_file(&mut session, "a.txt").unwrap();
         let wrong_file_id = [0x99; 16];
-        assert!(matches!(
-            store.read_file(&session, wrong_file_id),
-            Err(BackingStoreError::Dek(DekError::MissingRecord))
-        ));
+        let wrong_file_error = store.read_file(&session, wrong_file_id).unwrap_err();
+        assert!(
+            matches!(
+                &wrong_file_error,
+                BackingStoreError::Signature(message) if message == "signature record is missing"
+            ),
+            "wrong file ID should fail closed during signature verification; got {wrong_file_error:?}"
+        );
 
-        // Different vault cannot unwrap or read A's file
+        // Different vault cannot verify A's signature or read A's file.
         let dir2 = temp_dir();
         let session2 = VaultSession::init(&dir2, b"other-vault-pass").unwrap();
-        assert!(store.read_file(&session2, entry.file_id).is_err());
+        let wrong_vault_error = store.read_file(&session2, entry.file_id).unwrap_err();
+        assert!(
+            matches!(
+                &wrong_vault_error,
+                BackingStoreError::Signature(message) if message == "invalid signature record metadata"
+            ),
+            "wrong vault ID should fail closed during signature verification; got {wrong_vault_error:?}"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&dir2).unwrap();

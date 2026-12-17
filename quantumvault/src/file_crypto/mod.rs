@@ -6,8 +6,8 @@
 //!
 //! # Security Boundaries
 //!
-//! - Encrypted FUSE writes remain disabled; this module provides the standalone
-//!   chunked file encryption/decryption engine.
+//! - `EncryptedQuantumVaultFs` uses this engine through `EncryptedBackingStore`;
+//!   Linux mount and remount acceptance testing remains pending.
 //! - Each chunk is authenticated before any of its plaintext is written to the
 //!   destination stream or temporary output file. However, `decrypt_stream`
 //!   writes to an arbitrary `Write` sink and cannot roll back plaintext from
@@ -30,7 +30,9 @@ use zeroize::Zeroize;
 
 use crate::dek::{DEK_LEN, DataEncryptionKey};
 use crate::key_manager::{AES_GCM_NONCE_LEN, MIN_CIPHERTEXT_LEN};
-use crate::nonce::{NonceAllocator, NonceDomain, NonceError, NoncePersistence};
+use crate::nonce::{
+    AllocatedNonceRange, NonceAllocator, NonceDomain, NonceError, NoncePersistence,
+};
 use crate::storage;
 
 pub const QVLT_MAGIC: &[u8; 4] = b"QVLT";
@@ -210,6 +212,56 @@ pub fn encrypt_stream<R: Read, W: Write + Seek, P: NoncePersistence>(
     file_id: [u8; 16],
     chunk_size: u32,
 ) -> Result<QvltHeader, FileCryptoError> {
+    encrypt_stream_inner(
+        reader,
+        writer,
+        dek,
+        nonce_allocator,
+        vault_id,
+        file_id,
+        chunk_size,
+        None,
+    )
+}
+
+/// Encrypts a stream after durably reserving exactly `nonce_count` consecutive
+/// nonces in one metadata update. Any unused reserved values are intentionally
+/// skipped, preserving crash safety without a durable write for every chunk.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encrypt_stream_with_nonce_count<R: Read, W: Write + Seek, P: NoncePersistence>(
+    reader: &mut R,
+    writer: &mut W,
+    dek: &DataEncryptionKey,
+    nonce_allocator: &NonceAllocator<P>,
+    vault_id: [u8; 16],
+    file_id: [u8; 16],
+    chunk_size: u32,
+    nonce_count: u64,
+) -> Result<QvltHeader, FileCryptoError> {
+    let nonce_range = nonce_allocator.allocate_range(nonce_count)?;
+    encrypt_stream_inner(
+        reader,
+        writer,
+        dek,
+        nonce_allocator,
+        vault_id,
+        file_id,
+        chunk_size,
+        Some(nonce_range),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_stream_inner<R: Read, W: Write + Seek, P: NoncePersistence>(
+    reader: &mut R,
+    writer: &mut W,
+    dek: &DataEncryptionKey,
+    nonce_allocator: &NonceAllocator<P>,
+    vault_id: [u8; 16],
+    file_id: [u8; 16],
+    chunk_size: u32,
+    nonce_range: Option<AllocatedNonceRange>,
+) -> Result<QvltHeader, FileCryptoError> {
     validate_identifier(&vault_id)?;
     validate_identifier(&file_id)?;
     let chunk_size_usize = validate_chunk_size(chunk_size)?;
@@ -263,7 +315,10 @@ pub fn encrypt_stream<R: Read, W: Write + Seek, P: NoncePersistence>(
 
             let plaintext_len =
                 u32::try_from(filled).map_err(|_| FileCryptoError::IntegerOverflow)?;
-            let allocated_nonce = nonce_allocator.allocate_nonce()?;
+            let allocated_nonce = match nonce_range {
+                Some(range) => range.nonce_at(chunk_index)?,
+                None => nonce_allocator.allocate_nonce()?,
+            };
             let aad = chunk_aad(
                 QVLT_VERSION,
                 &vault_id,

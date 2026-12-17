@@ -7,8 +7,8 @@
 //!
 //! # Security Boundaries
 //!
-//! - Wrapped DEK persistence does NOT provide encrypted filesystem storage or
-//!   file-chunk encryption (which will be implemented in a subsequent milestone).
+//! - Wrapped DEKs are used by the encrypted backing store and chunked file
+//!   encryption path; Linux mount acceptance testing remains pending.
 //! - Cross-process nonce allocation safety relies on Unix `flock(LOCK_EX)` in
 //!   `crate::nonce`; non-Unix targets do not provide equivalent OS-level locking.
 

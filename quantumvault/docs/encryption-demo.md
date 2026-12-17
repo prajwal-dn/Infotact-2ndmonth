@@ -71,3 +71,8 @@ DEMO COMPLETE
 - **No Full Backing-Store Rollback Protection:** Local `.qvnc` persistence cannot detect full filesystem snapshot rollback without an external trusted anchor.
 - **Unix File Locking:** Cross-process `.qvnc` locking relies on `flock(LOCK_EX)` on Unix targets.
 - **Educational Prototype:** Not formally audited or certified for production use.
+
+
+## Current website and mount status (verified 2026-12-17)
+
+The website's default workspace is a browser-only simulation. Its Live Rust lab uses the separate local HTTP API for AES-256-GCM round trips and does not write through FUSE. Fresh disposable-vault FUSE mount/remount acceptance passed on Kali; see the preserved release-audit evidence directory. The demo binary remains standalone and does not mount FUSE.

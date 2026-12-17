@@ -1,7 +1,7 @@
 # Vault Unlock & Persistent Manifest (`src/vault/mod.rs`)
 
 - **Milestone:** FUSE Integration Milestone 1 (Vault Unlock & Persistent Manifest)
-- **Status:** Implemented (`src/vault/mod.rs`); **Encrypted FUSE reads/writes remain unimplemented.**
+- **Status:** Implemented and used by the encrypted FUSE mount; fresh Kali mount/remount acceptance passed on 2026-12-17.
 
 ## 1. Overview
 
@@ -53,4 +53,4 @@ See [file-format.md](file-format.md) Section 18 for the exact binary layouts of 
 
 - **Unix-Only Cross-Process Locking:** Advisory `flock(LOCK_EX)` locking applies to Unix targets; non-Unix targets do not provide cross-process lock serialization.
 - **No Full Backing-Store Rollback Protection:** Local `.qvvt`/`.qvmf` files cannot detect an attacker restoring an older snapshot of the entire backing directory; that requires an external trusted anchor.
-- **No FUSE Integration Yet:** `QuantumVaultFs` remains an unencrypted in-memory MVP until subsequent milestones wire `VaultSession` and `file_crypto` into FUSE operations.
+- The original `QuantumVaultFs` remains an in-memory MVP; the production mount binary uses `EncryptedQuantumVaultFs` and this `VaultSession` implementation.

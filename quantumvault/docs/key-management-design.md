@@ -235,3 +235,8 @@ Protected key records generate a 96-bit (12-byte) cryptographically secure rando
 - Rollback protection against external backing-store restoration (requires a trusted external anchor).
 - Cross-process/multi-instance nonce locking on non-Unix platforms (relies on Unix `flock(LOCK_EX)`).
 - Writable FUSE filesystem encryption (remains disabled until chunk encryption and remount recovery are integrated and tested).
+
+
+## Current implementation status (verified 2026-12-17)
+
+New vaults use ML-KEM-768 decapsulation and HKDF-SHA-256 for the DEK-wrapping key; ML-DSA-65 signs encrypted file-record digests, which are verified before decryption. AES-256-GCM protects file data and key records. Empty legacy vaults can enable PQC; migration of non-empty legacy vaults is not implemented. Kali FUSE mount/remount acceptance passed on a fresh disposable vault. Full snapshot rollback protection still requires a trusted external anchor.

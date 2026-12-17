@@ -3,9 +3,9 @@
 //!
 //! # Security Boundaries
 //!
-//! - Milestone 1 provides vault identity, Argon2id/HKDF-SHA-256 unlock, and
-//!   AES-256-GCM authenticated manifest persistence only. Encrypted FUSE
-//!   filesystem operations are not yet implemented.
+//! - Vault identity, Argon2id/HKDF-SHA-256 unlock, and authenticated manifest
+//!   persistence are used by the encrypted FUSE mount. Linux mount acceptance
+//!   testing remains pending.
 //! - Secret keys (`vault_master`, `manifest_key`, `DekWrappingKey`) are held in
 //!   `SecretBytes` in memory while unlocked and zeroized on `lock()` or drop.
 //! - Local `.qvvt` / `.qvmf` persistence does NOT protect against full
@@ -33,8 +33,9 @@ use zeroize::Zeroize;
 use crate::dek::{DekError, DekWrappingKey};
 use crate::key_manager::{
     AES_GCM_NONCE_LEN, ARGON2_SALT_LEN, DERIVED_KEY_LEN, KeyDerivationError, KeyPurpose,
-    MIN_CIPHERTEXT_LEN, SecretBytes, derive_password_key, derive_subkey, fill_random,
-    generate_salt,
+    MIN_CIPHERTEXT_LEN, ProtectedKeyError, SecretBytes, derive_password_key, derive_subkey,
+    fill_random, generate_salt, load_and_recover_mldsa_private_key,
+    load_and_recover_mlkem_private_key, save_mldsa_private_key_new, save_mlkem_private_key_new,
 };
 use crate::storage;
 
@@ -51,6 +52,11 @@ pub const MANIFEST_HEADER_SIZE: usize = 58;
 pub const MAX_MANIFEST_RECORD_SIZE: usize = 16 * 1024 * 1024;
 pub const MAX_MANIFEST_FILENAME_LEN: usize = 255;
 pub const FIRST_REGULAR_INO: u64 = 2;
+pub const MLKEM_STATE_FILENAME: &str = "mlkem_state.qvkm";
+pub const MLDSA_PUBLIC_KEY_FILENAME: &str = "mldsa_public.qvdp";
+const MLKEM_STATE_MAGIC: &[u8; 4] = b"QVK1";
+const MLKEM_STATE_HEADER_LEN: usize =
+    4 + 2 + 16 + crate::crypto::MLKEM768_PUBLIC_KEY_LEN + crate::crypto::MLKEM768_CIPHERTEXT_LEN;
 
 const ARGON2_MEMORY_KIB_V1: u32 = 64 * 1024;
 const ARGON2_ITERATIONS_V1: u32 = 3;
@@ -641,6 +647,8 @@ impl VaultPersistence for AtomicVaultPersistence {
 struct UnlockedSecrets {
     manifest_key: SecretBytes,
     dek_wrapping_key: DekWrappingKey,
+    mldsa_private_key: Option<SecretBytes>,
+    mldsa_public_key: Option<Vec<u8>>,
 }
 
 /// Unlocked QuantumVault session holding derived vault keys and the in-memory manifest.
@@ -723,20 +731,43 @@ impl<P: VaultPersistence> VaultSession<P> {
             argon2_parallelism: ARGON2_PARALLELISM_V1,
         };
 
-        let secrets = derive_vault_secrets(password, &vault_record)?;
+        let password_key = derive_password_key(password, &vault_record.argon2_salt)?;
+        let vault_master = derive_subkey(
+            password_key.expose(),
+            &vault_record.vault_id,
+            KeyPurpose::VaultMaster,
+        )?;
+        let manifest_key = derive_subkey(
+            vault_master.expose(),
+            &vault_record.vault_id,
+            KeyPurpose::ManifestProtection,
+        )?;
         let manifest = VaultManifest::new(vault_id)?;
-        let encrypted_manifest = encrypt_manifest(&manifest, &secrets.manifest_key)?;
+        let encrypted_manifest = encrypt_manifest(&manifest, &manifest_key)?;
         let manifest_bytes = encrypted_manifest.to_bytes()?;
 
-        persistence
-            .create_new_atomic(vault_dir, VAULT_FILENAME, &vault_record.to_bytes())
-            .map_err(|err| map_create_error(err, VaultError::AlreadyExists))?;
+        let (dek_wrapping_key, mldsa_private_key, mldsa_public_key) =
+            initialize_pqc_keys(vault_dir, password, vault_id)?;
+        let secrets = UnlockedSecrets {
+            manifest_key,
+            dek_wrapping_key,
+            mldsa_private_key: Some(mldsa_private_key),
+            mldsa_public_key: Some(mldsa_public_key),
+        };
+
+        if let Err(err) =
+            persistence.create_new_atomic(vault_dir, VAULT_FILENAME, &vault_record.to_bytes())
+        {
+            remove_pqc_key_files(vault_dir);
+            return Err(map_create_error(err, VaultError::AlreadyExists));
+        }
 
         if let Err(err) =
             persistence.create_new_atomic(vault_dir, MANIFEST_FILENAME, &manifest_bytes)
         {
             // Only remove `vault.qvvt` created by this attempt under `_init_lock`.
             let _ = persistence.remove_file(vault_dir, VAULT_FILENAME);
+            remove_pqc_key_files(vault_dir);
             return Err(map_create_error(err, VaultError::AlreadyExists));
         }
 
@@ -785,7 +816,7 @@ impl<P: VaultPersistence> VaultSession<P> {
             return Err(VaultError::VaultIdMismatch);
         }
 
-        let secrets = derive_vault_secrets(password, &vault_record)?;
+        let secrets = derive_vault_secrets(vault_dir, password, &vault_record)?;
         let manifest = decrypt_manifest(
             &encrypted_manifest,
             &secrets.manifest_key,
@@ -805,6 +836,14 @@ impl<P: VaultPersistence> VaultSession<P> {
     /// Locks the vault and immediately drops/zeroizes all derived secret material.
     pub fn lock(&mut self) {
         self.secrets = None;
+        for entry in &mut self.manifest.entries {
+            entry.name.zeroize();
+            entry.ino.zeroize();
+            entry.file_id.zeroize();
+        }
+        self.manifest.entries.clear();
+        self.manifest.revision.zeroize();
+        self.manifest.next_ino = FIRST_REGULAR_INO;
     }
 
     /// Returns `true` if the vault is currently unlocked.
@@ -835,6 +874,58 @@ impl<P: VaultPersistence> VaultSession<P> {
     pub fn dek_wrapping_key(&self) -> Result<&DekWrappingKey, VaultError> {
         let secrets = self.secrets.as_ref().ok_or(VaultError::VaultLocked)?;
         Ok(&secrets.dek_wrapping_key)
+    }
+
+    /// Returns true when this vault uses ML-KEM for DEK wrapping and ML-DSA for file signatures.
+    pub fn pqc_enabled(&self) -> bool {
+        self.secrets.as_ref().is_some_and(|secrets| {
+            secrets.mldsa_private_key.is_some() && secrets.mldsa_public_key.is_some()
+        })
+    }
+
+    /// Enables PQC keys for a legacy vault only while it has no files.
+    /// Existing file DEKs are not silently rewrapped; callers receive an error
+    /// when a non-empty legacy vault needs an explicit migration procedure.
+    pub fn enable_pqc(&mut self, password: &[u8]) -> Result<(), VaultError> {
+        if self.secrets.is_none() {
+            return Err(VaultError::VaultLocked);
+        }
+        if self.pqc_enabled() {
+            return Ok(());
+        }
+        if !self.manifest()?.entries.is_empty() {
+            return Err(VaultError::Pqc(
+                "cannot enable PQC keys for a non-empty legacy vault; migrate its DEKs first"
+                    .to_owned(),
+            ));
+        }
+
+        let (dek_wrapping_key, mldsa_private_key, mldsa_public_key) =
+            initialize_pqc_keys(&self.vault_dir, password, self.vault_id)?;
+        let secrets = self.secrets.as_mut().ok_or(VaultError::VaultLocked)?;
+        secrets.dek_wrapping_key = dek_wrapping_key;
+        secrets.mldsa_private_key = Some(mldsa_private_key);
+        secrets.mldsa_public_key = Some(mldsa_public_key);
+        Ok(())
+    }
+
+    /// Internal signing-key access for the encrypted backing store.
+    pub(crate) fn mldsa_private_key(&self) -> Result<&[u8], VaultError> {
+        let secrets = self.secrets.as_ref().ok_or(VaultError::VaultLocked)?;
+        secrets
+            .mldsa_private_key
+            .as_ref()
+            .map(SecretBytes::expose)
+            .ok_or_else(|| VaultError::Pqc("ML-DSA signing key is unavailable".to_owned()))
+    }
+
+    /// Public verification-key access for the encrypted backing store.
+    pub(crate) fn mldsa_public_key(&self) -> Result<&[u8], VaultError> {
+        let secrets = self.secrets.as_ref().ok_or(VaultError::VaultLocked)?;
+        secrets
+            .mldsa_public_key
+            .as_deref()
+            .ok_or_else(|| VaultError::Pqc("ML-DSA verification key is unavailable".to_owned()))
     }
 
     /// Reads and authenticates `manifest.qvmf` from disk. Caller must hold the manifest lock.
@@ -1009,9 +1100,57 @@ impl<P: VaultPersistence> VaultSession<P> {
         self.persist_manifest_locked(expected_revision, candidate)?;
         Ok(removed)
     }
+
+    /// Renames a manifest entry without changing its inode or file ID.
+    /// The update is persisted as one authenticated manifest replacement.
+    pub fn rename_file(&mut self, old_name: &str, new_name: &str) -> Result<(), VaultError> {
+        if self.secrets.is_none() {
+            return Err(VaultError::VaultLocked);
+        }
+        if self.reconciliation_required {
+            return Err(VaultError::ReconciliationRequired);
+        }
+        validate_manifest_filename(old_name)?;
+        validate_manifest_filename(new_name)?;
+
+        let _manifest_lock = self
+            .persistence
+            .acquire_lock(&self.vault_dir, MANIFEST_FILENAME)
+            .map_err(VaultError::Io)?;
+        let secrets = self.secrets.as_ref().ok_or(VaultError::VaultLocked)?;
+        let disk_manifest = self.read_and_decrypt_manifest_locked(secrets)?;
+        if disk_manifest.revision != self.manifest.revision {
+            return Err(VaultError::RevisionConflict);
+        }
+        if disk_manifest
+            .entries
+            .iter()
+            .any(|entry| entry.name == new_name)
+        {
+            return Err(VaultError::DuplicateFilename);
+        }
+        let pos = disk_manifest
+            .entries
+            .iter()
+            .position(|entry| entry.name == old_name)
+            .ok_or(VaultError::EntryNotFound)?;
+
+        let expected_revision = disk_manifest.revision;
+        let mut candidate = disk_manifest;
+        candidate.entries[pos].name = new_name.to_string();
+        self.persist_manifest_locked(expected_revision, candidate)?;
+        Ok(())
+    }
+}
+
+impl<P: VaultPersistence> Drop for VaultSession<P> {
+    fn drop(&mut self) {
+        self.lock();
+    }
 }
 
 fn derive_vault_secrets(
+    vault_dir: &Path,
     password: &[u8],
     vault_record: &VaultRecord,
 ) -> Result<UnlockedSecrets, VaultError> {
@@ -1026,11 +1165,153 @@ fn derive_vault_secrets(
         &vault_record.vault_id,
         KeyPurpose::ManifestProtection,
     )?;
-    let dek_wrapping_key = DekWrappingKey::derive(vault_master.expose(), &vault_record.vault_id)?;
+    let kem_path = vault_dir.join(MLKEM_STATE_FILENAME);
+    let (dek_wrapping_key, mldsa_private_key, mldsa_public_key) = if kem_path.exists() {
+        let state_bytes = fs::read(&kem_path).map_err(VaultError::Io)?;
+        let (public_key, ciphertext) = decode_mlkem_state(&state_bytes, &vault_record.vault_id)?;
+        let kem_private =
+            load_and_recover_mlkem_private_key(vault_dir, password, &vault_record.vault_id)
+                .map_err(map_unlock_protected_key_error)?;
+        let shared_secret = crate::crypto::mlkem768_decapsulate(&ciphertext, kem_private.expose())
+            .map_err(|error| VaultError::Pqc(error.to_owned()))?;
+        let dek_wrapping_key =
+            DekWrappingKey::derive(shared_secret.expose(), &vault_record.vault_id)?;
+        let mldsa_private_key =
+            load_and_recover_mldsa_private_key(vault_dir, password, &vault_record.vault_id)
+                .map_err(map_unlock_protected_key_error)?;
+        let mldsa_public_key =
+            fs::read(vault_dir.join(MLDSA_PUBLIC_KEY_FILENAME)).map_err(VaultError::Io)?;
+        if public_key.len() != crate::crypto::MLKEM768_PUBLIC_KEY_LEN
+            || mldsa_public_key.len() != crate::crypto::MLDSA65_PUBLIC_KEY_LEN
+        {
+            return Err(VaultError::Pqc(
+                "invalid persisted post-quantum key length".to_owned(),
+            ));
+        }
+        (
+            dek_wrapping_key,
+            Some(mldsa_private_key),
+            Some(mldsa_public_key),
+        )
+    } else {
+        // Existing prototype vaults predate the PQC key records. Preserve their
+        // current AES/Argon2/HKDF behavior; they remain explicitly non-PQC until migrated.
+        (
+            DekWrappingKey::derive(vault_master.expose(), &vault_record.vault_id)?,
+            None,
+            None,
+        )
+    };
     Ok(UnlockedSecrets {
         manifest_key,
         dek_wrapping_key,
+        mldsa_private_key,
+        mldsa_public_key,
     })
+}
+
+fn initialize_pqc_keys(
+    vault_dir: &Path,
+    password: &[u8],
+    vault_id: [u8; 16],
+) -> Result<(DekWrappingKey, SecretBytes, Vec<u8>), VaultError> {
+    for filename in [
+        MLKEM_STATE_FILENAME,
+        MLDSA_PUBLIC_KEY_FILENAME,
+        crate::key_manager::MLKEM_PRIVATE_KEY_FILENAME,
+        crate::key_manager::MLDSA_PRIVATE_KEY_FILENAME,
+    ] {
+        if fs::symlink_metadata(vault_dir.join(filename)).is_ok() {
+            return Err(VaultError::Pqc(format!(
+                "refusing to overwrite existing key file {filename}"
+            )));
+        }
+    }
+
+    let mut created = Vec::new();
+    let result = (|| {
+        let (kem_public, kem_private) = crate::crypto::mlkem768_generate_keypair()
+            .map_err(|error| VaultError::Pqc(error.to_owned()))?;
+        let (kem_ciphertext, shared_secret) = crate::crypto::mlkem768_encapsulate(&kem_public)
+            .map_err(|error| VaultError::Pqc(error.to_owned()))?;
+        let dek_wrapping_key = DekWrappingKey::derive(shared_secret.expose(), &vault_id)?;
+        let state = encode_mlkem_state(vault_id, &kem_public, &kem_ciphertext)?;
+        crate::storage::atomic_create_new(vault_dir, MLKEM_STATE_FILENAME, &state)
+            .map_err(VaultError::Io)?;
+        created.push(MLKEM_STATE_FILENAME);
+
+        save_mlkem_private_key_new(vault_dir, password, vault_id, kem_private.expose())?;
+        created.push(crate::key_manager::MLKEM_PRIVATE_KEY_FILENAME);
+
+        let (mldsa_public_key, mldsa_private_key) = crate::crypto::mldsa65_generate_keypair()
+            .map_err(|error| VaultError::Pqc(error.to_owned()))?;
+        crate::storage::atomic_create_new(vault_dir, MLDSA_PUBLIC_KEY_FILENAME, &mldsa_public_key)
+            .map_err(VaultError::Io)?;
+        created.push(MLDSA_PUBLIC_KEY_FILENAME);
+        save_mldsa_private_key_new(vault_dir, password, vault_id, mldsa_private_key.expose())?;
+        created.push(crate::key_manager::MLDSA_PRIVATE_KEY_FILENAME);
+        Ok((dek_wrapping_key, mldsa_private_key, mldsa_public_key))
+    })();
+
+    if result.is_err() {
+        for filename in created {
+            let _ = fs::remove_file(vault_dir.join(filename));
+        }
+    }
+    result
+}
+
+fn remove_pqc_key_files(vault_dir: &Path) {
+    for filename in [
+        MLKEM_STATE_FILENAME,
+        MLDSA_PUBLIC_KEY_FILENAME,
+        crate::key_manager::MLKEM_PRIVATE_KEY_FILENAME,
+        crate::key_manager::MLDSA_PRIVATE_KEY_FILENAME,
+    ] {
+        let _ = fs::remove_file(vault_dir.join(filename));
+    }
+}
+
+fn encode_mlkem_state(
+    vault_id: [u8; 16],
+    public_key: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, VaultError> {
+    if public_key.len() != crate::crypto::MLKEM768_PUBLIC_KEY_LEN
+        || ciphertext.len() != crate::crypto::MLKEM768_CIPHERTEXT_LEN
+    {
+        return Err(VaultError::Pqc(
+            "invalid ML-KEM-768 material length".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(MLKEM_STATE_HEADER_LEN);
+    bytes.extend_from_slice(MLKEM_STATE_MAGIC);
+    bytes.extend_from_slice(&1_u16.to_be_bytes());
+    bytes.extend_from_slice(&vault_id);
+    bytes.extend_from_slice(public_key);
+    bytes.extend_from_slice(ciphertext);
+    Ok(bytes)
+}
+
+fn decode_mlkem_state(
+    bytes: &[u8],
+    expected_vault_id: &[u8; 16],
+) -> Result<(Vec<u8>, Vec<u8>), VaultError> {
+    if bytes.len() != MLKEM_STATE_HEADER_LEN {
+        return Err(VaultError::Pqc(
+            "invalid ML-KEM state record length".to_owned(),
+        ));
+    }
+    if &bytes[..4] != MLKEM_STATE_MAGIC || u16::from_be_bytes([bytes[4], bytes[5]]) != 1 {
+        return Err(VaultError::Pqc(
+            "unsupported ML-KEM state record".to_owned(),
+        ));
+    }
+    if &bytes[6..22] != expected_vault_id {
+        return Err(VaultError::VaultIdMismatch);
+    }
+    let public_end = 22 + crate::crypto::MLKEM768_PUBLIC_KEY_LEN;
+    Ok((bytes[22..public_end].to_vec(), bytes[public_end..].to_vec()))
 }
 
 fn map_create_error(err: io::Error, already_exists: VaultError) -> VaultError {
@@ -1067,6 +1348,8 @@ pub enum VaultError {
     RevisionConflict,
     ReconciliationRequired,
     MalformedManifest,
+    Pqc(String),
+    ProtectedKey(crate::key_manager::ProtectedKeyError),
     Derivation(KeyDerivationError),
     Dek(DekError),
     Random(getrandom::Error),
@@ -1076,6 +1359,12 @@ pub enum VaultError {
 impl From<KeyDerivationError> for VaultError {
     fn from(err: KeyDerivationError) -> Self {
         Self::Derivation(err)
+    }
+}
+
+impl From<crate::key_manager::ProtectedKeyError> for VaultError {
+    fn from(err: crate::key_manager::ProtectedKeyError) -> Self {
+        Self::ProtectedKey(err)
     }
 }
 
@@ -1095,7 +1384,7 @@ impl fmt::Display for VaultError {
             Self::AuthenticationFailed => {
                 write!(
                     f,
-                    "vault authentication failed (wrong password or tampered manifest)"
+                    "vault authentication failed (wrong password or tampered authenticated data)"
                 )
             }
             Self::InvalidMagic => write!(f, "invalid vault or manifest magic bytes"),
@@ -1122,6 +1411,8 @@ impl fmt::Display for VaultError {
                 "manifest persistence failed ambiguously; call reload_manifest() to reconcile"
             ),
             Self::MalformedManifest => write!(f, "malformed manifest payload"),
+            Self::Pqc(e) => write!(f, "post-quantum key error: {e}"),
+            Self::ProtectedKey(e) => write!(f, "protected-key error: {e}"),
             Self::Derivation(e) => write!(f, "key derivation error: {e}"),
             Self::Dek(e) => write!(f, "DEK wrapping key error: {e}"),
             Self::Random(e) => write!(f, "CSPRNG error: {e}"),
@@ -1134,6 +1425,7 @@ impl Error for VaultError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Derivation(e) => Some(e),
+            Self::ProtectedKey(e) => Some(e),
             Self::Dek(e) => Some(e),
             Self::Io(e) => Some(e),
             _ => None,
@@ -1141,9 +1433,17 @@ impl Error for VaultError {
     }
 }
 
+fn map_unlock_protected_key_error(error: ProtectedKeyError) -> VaultError {
+    match error {
+        ProtectedKeyError::Authentication => VaultError::AuthenticationFailed,
+        other => VaultError::ProtectedKey(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1157,6 +1457,20 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn snapshot_stored_files(dir: &Path) -> io::Result<BTreeMap<std::ffi::OsString, Vec<u8>>> {
+        let mut snapshot = BTreeMap::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || entry.file_name().to_string_lossy().ends_with(".lock")
+            {
+                continue;
+            }
+            snapshot.insert(entry.file_name(), fs::read(entry.path())?);
+        }
+        Ok(snapshot)
     }
 
     struct FailWriteVaultPersistence {
@@ -1303,6 +1617,9 @@ mod tests {
         let session = VaultSession::init(&dir, password).unwrap();
         let vault_id = session.vault_id();
         let wrap_key_id = session.dek_wrapping_key().unwrap().key_id();
+        assert!(session.pqc_enabled());
+        assert!(dir.join(MLKEM_STATE_FILENAME).exists());
+        assert!(dir.join(MLDSA_PUBLIC_KEY_FILENAME).exists());
         assert!(session.is_unlocked());
         assert_eq!(session.manifest().unwrap().next_ino, FIRST_REGULAR_INO);
         drop(session);
@@ -1316,6 +1633,7 @@ mod tests {
         assert_eq!(unlocked.vault_id(), vault_id);
         assert_eq!(unlocked.dek_wrapping_key().unwrap().key_id(), wrap_key_id);
         assert!(unlocked.is_unlocked());
+        assert!(unlocked.pqc_enabled());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1351,17 +1669,14 @@ mod tests {
         let dir = temp_dir();
         VaultSession::init(&dir, b"right-password").unwrap();
 
-        let vault_before = fs::read(dir.join(VAULT_FILENAME)).unwrap();
-        let manifest_before = fs::read(dir.join(MANIFEST_FILENAME)).unwrap();
+        let files_before = snapshot_stored_files(&dir).unwrap();
 
         let err = VaultSession::unlock(&dir, b"wrong-password").unwrap_err();
-        assert!(matches!(err, VaultError::AuthenticationFailed));
-
-        assert_eq!(fs::read(dir.join(VAULT_FILENAME)).unwrap(), vault_before);
-        assert_eq!(
-            fs::read(dir.join(MANIFEST_FILENAME)).unwrap(),
-            manifest_before
+        assert!(
+            matches!(&err, VaultError::AuthenticationFailed),
+            "wrong password should return the public authentication error; got {err:?}"
         );
+        assert_eq!(snapshot_stored_files(&dir).unwrap(), files_before);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1554,6 +1869,7 @@ mod tests {
         let dir = temp_dir();
         let password = b"super-secret-password";
         let mut session = VaultSession::init(&dir, password).unwrap();
+        session.register_file("sensitive-name.txt").unwrap();
 
         let debug_str = format!("{session:?}");
         assert!(!debug_str.contains("super-secret-password"));
@@ -1561,6 +1877,8 @@ mod tests {
 
         session.lock();
         assert!(!session.is_unlocked());
+        assert!(session.manifest.entries.is_empty());
+        assert_eq!(session.manifest.revision, 0);
         assert!(matches!(session.manifest(), Err(VaultError::VaultLocked)));
         assert!(matches!(
             session.dek_wrapping_key(),
@@ -1683,6 +2001,11 @@ mod tests {
         assert!(matches!(err, VaultError::Io(_)));
         assert!(!dir.join(VAULT_FILENAME).exists());
         assert!(!dir.join(MANIFEST_FILENAME).exists());
+        assert!(!dir.join(MLKEM_STATE_FILENAME).exists());
+        assert!(
+            !dir.join(crate::key_manager::MLKEM_PRIVATE_KEY_FILENAME)
+                .exists()
+        );
 
         // Subsequent clean init succeeds deterministically
         let session = VaultSession::init(&dir, password).unwrap();
@@ -1723,6 +2046,24 @@ mod tests {
         let err = session.remove_file("../bad.txt").unwrap_err();
         assert!(matches!(err, VaultError::InvalidFilename));
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_empty_vault_can_enable_pqc_without_overwriting_data() {
+        let dir = temp_dir();
+        let password = b"legacy-upgrade-pass";
+        VaultSession::init(&dir, password).unwrap();
+        remove_pqc_key_files(&dir);
+
+        let mut session = VaultSession::unlock(&dir, password).unwrap();
+        assert!(!session.pqc_enabled());
+        session.enable_pqc(password).unwrap();
+        assert!(session.pqc_enabled());
+        drop(session);
+
+        let reopened = VaultSession::unlock(&dir, password).unwrap();
+        assert!(reopened.pqc_enabled());
         fs::remove_dir_all(&dir).unwrap();
     }
 
