@@ -1,3 +1,4 @@
+import { apiUrl } from './lib/api';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight, Check, FileKey2, FileText, FolderClosed, KeyRound, LockKeyhole,
@@ -255,7 +256,7 @@ export function App() {
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 2500);
       try {
-        const response = await fetch('/api/health', { cache: 'no-store', signal: controller.signal });
+        const response = await fetch(apiUrl('/api/health'), { cache: 'no-store', signal: controller.signal });
         if (!response.ok) throw new Error('Health endpoint unavailable');
         const health = (await response.json()) as { ok?: boolean; engine?: string };
         if (active) {

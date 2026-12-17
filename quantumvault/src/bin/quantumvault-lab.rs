@@ -4,6 +4,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +18,10 @@ const LISTEN_ADDR: &str = "127.0.0.1:3001";
 const LISTEN_ADDR_ENV: &str = "QUANTUMVAULT_LAB_BIND";
 const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_SESSIONS: usize = 32;
+const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+const CORS_ORIGINS_ENV: &str = "QUANTUMVAULT_LAB_CORS_ORIGINS";
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct LabSession {
     dek: DataEncryptionKey,
@@ -26,6 +31,7 @@ struct LabSession {
     original_size: u64,
     session_dir: PathBuf,
     decrypted_ready: bool,
+    last_activity: Instant,
 }
 
 impl Drop for LabSession {
@@ -34,7 +40,108 @@ impl Drop for LabSession {
     }
 }
 
-type SessionStore = Arc<Mutex<HashMap<String, LabSession>>>;
+struct SessionState {
+    sessions: HashMap<String, LabSession>,
+    reserved: usize,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            reserved: 0,
+        }
+    }
+}
+
+type SessionStore = Arc<Mutex<SessionState>>;
+
+fn purge_expired_sessions(
+    state: &mut SessionState,
+    now: Instant,
+    ttl: Duration,
+) -> Vec<LabSession> {
+    let expired_keys: Vec<String> = state
+        .sessions
+        .iter()
+        .filter(|(_, session)| now.duration_since(session.last_activity) >= ttl)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut expired = Vec::with_capacity(expired_keys.len());
+    for key in expired_keys {
+        if let Some(session) = state.sessions.remove(&key) {
+            expired.push(session);
+        }
+    }
+    expired
+}
+
+struct SlotReservation {
+    store: SessionStore,
+    committed: bool,
+}
+
+impl SlotReservation {
+    fn reserve(
+        store: &SessionStore,
+        max_sessions: usize,
+        now: Instant,
+        ttl: Duration,
+    ) -> Result<Self, (String, String)> {
+        let (expired, res) = {
+            let mut guard = store.lock().map_err(|_| {
+                (
+                    "500 Internal Server Error".into(),
+                    "session lock poisoned".into(),
+                )
+            })?;
+            let expired = purge_expired_sessions(&mut guard, now, ttl);
+            if guard.sessions.len() + guard.reserved >= max_sessions {
+                (
+                    expired,
+                    Err((
+                        "429 Too Many Requests".into(),
+                        "session limit reached; try again later".into(),
+                    )),
+                )
+            } else {
+                guard.reserved += 1;
+                (
+                    expired,
+                    Ok(Self {
+                        store: Arc::clone(store),
+                        committed: false,
+                    }),
+                )
+            }
+        };
+        drop(expired);
+        res
+    }
+
+    fn commit(mut self, session_id: String, session: LabSession) -> Result<(), (String, String)> {
+        let mut guard = self.store.lock().map_err(|_| {
+            (
+                "500 Internal Server Error".into(),
+                "session lock poisoned".into(),
+            )
+        })?;
+        guard.reserved = guard.reserved.saturating_sub(1);
+        guard.sessions.insert(session_id, session);
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Ok(mut guard) = self.store.lock()
+        {
+            guard.reserved = guard.reserved.saturating_sub(1);
+        }
+    }
+}
 
 fn generate_non_zero_id() -> Result<[u8; 16], String> {
     let mut id = [0_u8; 16];
@@ -146,9 +253,62 @@ fn write_response(
     stream.flush()
 }
 
-fn write_json_error(stream: &mut TcpStream, status: &str, msg: &str) -> io::Result<()> {
+fn write_json_error(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_headers: &[(&str, &str)],
+    msg: &str,
+) -> io::Result<()> {
     let body = format!(r#"{{"error":"{}"}}"#, json_escape(msg));
-    write_response(stream, status, "application/json", &[], body.as_bytes())
+    write_response(
+        stream,
+        status,
+        "application/json",
+        extra_headers,
+        body.as_bytes(),
+    )
+}
+
+fn parse_cors_allowlist(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|entry| entry.trim().trim_end_matches('/'))
+        .filter(|origin| {
+            if origin.is_empty() || *origin == "*" {
+                return false;
+            }
+            let Some(rest) = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"))
+            else {
+                return false;
+            };
+            !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.contains('?')
+                && !rest.contains('#')
+                && !rest.chars().any(char::is_whitespace)
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn cors_headers_for_origin<'a>(
+    origin: Option<&'a str>,
+    allowlist: &[String],
+) -> Vec<(&'static str, &'a str)> {
+    let Some(origin) = origin else {
+        return Vec::new();
+    };
+    if allowlist.iter().any(|allowed| allowed == origin) {
+        vec![
+            ("Access-Control-Allow-Origin", origin),
+            ("Vary", "Origin"),
+            ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+            ("Access-Control-Allow-Headers", "Content-Type, X-Filename"),
+        ]
+    } else {
+        Vec::new()
+    }
 }
 
 struct ParsedRequest {
@@ -159,7 +319,8 @@ struct ParsedRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, (String, String)> {
+    let bad = |msg: &str| ("400 Bad Request".to_string(), msg.to_string());
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     let header_end;
@@ -167,9 +328,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
     loop {
         let n = stream
             .read(&mut chunk)
-            .map_err(|e| format!("read error: {e}"))?;
+            .map_err(|e| bad(&format!("read error: {e}")))?;
         if n == 0 {
-            return Err("unexpected EOF while reading headers".to_string());
+            return Err(bad("unexpected EOF while reading headers"));
         }
         raw.extend_from_slice(&chunk[..n]);
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -177,17 +338,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
             break;
         }
         if raw.len() > MAX_HEADER_BYTES {
-            return Err("HTTP headers exceed maximum size".to_string());
+            return Err(bad("HTTP headers exceed maximum size"));
         }
     }
 
     let header_str =
-        std::str::from_utf8(&raw[..header_end]).map_err(|_| "invalid UTF-8 headers".to_string())?;
+        std::str::from_utf8(&raw[..header_end]).map_err(|_| bad("invalid UTF-8 headers"))?;
     let mut lines = header_str.split("\r\n");
-    let req_line = lines.next().ok_or("missing request line")?;
+    let req_line = lines.next().ok_or_else(|| bad("missing request line"))?;
     let mut parts = req_line.split_whitespace();
-    let method = parts.next().ok_or("missing method")?.to_string();
-    let target = parts.next().ok_or("missing target")?;
+    let method = parts
+        .next()
+        .ok_or_else(|| bad("missing method"))?
+        .to_string();
+    let target = parts.next().ok_or_else(|| bad("missing target"))?;
 
     let (path, query_str) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q),
@@ -211,13 +375,16 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
         }
     }
 
-    let content_length: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_length: usize = match headers.get("content-length") {
+        Some(raw_len) => raw_len
+            .parse::<usize>()
+            .map_err(|_| bad("invalid Content-Length header"))?,
+        None => 0,
+    };
     if content_length > MAX_UPLOAD_BYTES {
-        return Err(format!(
-            "payload exceeds maximum allowed size ({MAX_UPLOAD_BYTES} bytes)"
+        return Err((
+            "413 Payload Too Large".to_string(),
+            format!("payload exceeds maximum allowed size ({MAX_UPLOAD_BYTES} bytes)"),
         ));
     }
 
@@ -227,9 +394,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
         let to_read = remaining.min(chunk.len());
         let n = stream
             .read(&mut chunk[..to_read])
-            .map_err(|e| format!("body read error: {e}"))?;
+            .map_err(|e| bad(&format!("body read error: {e}")))?;
         if n == 0 {
-            return Err("unexpected EOF while reading body".to_string());
+            return Err(bad("unexpected EOF while reading body"));
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -245,12 +412,23 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
 }
 
 fn handle_encrypt(req: &ParsedRequest, store: &SessionStore) -> Result<String, (String, String)> {
+    handle_encrypt_with_config(req, store, MAX_SESSIONS, Instant::now(), SESSION_TTL)
+}
+
+fn handle_encrypt_with_config(
+    req: &ParsedRequest,
+    store: &SessionStore,
+    max_sessions: usize,
+    now: Instant,
+    ttl: Duration,
+) -> Result<String, (String, String)> {
     if req.body.len() > MAX_UPLOAD_BYTES {
         return Err((
             "413 Payload Too Large".into(),
             format!("payload exceeds maximum allowed size ({MAX_UPLOAD_BYTES} bytes)"),
         ));
     }
+    let reservation = SlotReservation::reserve(store, max_sessions, now, ttl)?;
     let filename = req
         .headers
         .get("x-filename")
@@ -356,17 +534,7 @@ fn handle_encrypt(req: &ParsedRequest, store: &SessionStore) -> Result<String, (
         next_counter
     );
 
-    let mut guard = store.lock().map_err(|_| {
-        (
-            "500 Internal Server Error".into(),
-            "session lock poisoned".into(),
-        )
-    })?;
-    // Keep session store bounded in memory for a local presentation server
-    if guard.len() >= 16 {
-        guard.clear();
-    }
-    guard.insert(
+    reservation.commit(
         session_id,
         LabSession {
             dek,
@@ -376,8 +544,9 @@ fn handle_encrypt(req: &ParsedRequest, store: &SessionStore) -> Result<String, (
             original_size,
             session_dir,
             decrypted_ready: false,
+            last_activity: now,
         },
-    );
+    )?;
 
     Ok(json)
 }
@@ -393,7 +562,11 @@ fn cleanup_session(req: &ParsedRequest, store: &SessionStore) -> Result<String, 
             "session lock poisoned".into(),
         )
     })?;
-    guard.remove(session_id);
+    let expired = purge_expired_sessions(&mut guard, Instant::now(), SESSION_TTL);
+    let removed = guard.sessions.remove(session_id);
+    drop(guard);
+    drop(expired);
+    drop(removed);
     Ok(r#"{"cleaned":true}"#.to_owned())
 }
 
@@ -407,6 +580,15 @@ fn health_json() -> String {
 }
 
 fn handle_decrypt(req: &ParsedRequest, store: &SessionStore) -> Result<String, (String, String)> {
+    handle_decrypt_at(req, store, Instant::now(), SESSION_TTL)
+}
+
+fn handle_decrypt_at(
+    req: &ParsedRequest,
+    store: &SessionStore,
+    now: Instant,
+    ttl: Duration,
+) -> Result<String, (String, String)> {
     let session_id = req
         .query
         .get("session")
@@ -418,12 +600,27 @@ fn handle_decrypt(req: &ParsedRequest, store: &SessionStore) -> Result<String, (
             "session lock poisoned".into(),
         )
     })?;
-    let session = guard.get_mut(session_id).ok_or_else(|| {
-        (
+    let expired = purge_expired_sessions(&mut guard, now, ttl);
+    if !expired.is_empty() && !guard.sessions.contains_key(session_id) {
+        drop(guard);
+        drop(expired);
+        return Err((
             "404 Not Found".into(),
             "session not found or expired".into(),
-        )
-    })?;
+        ));
+    }
+    let session = match guard.sessions.get_mut(session_id) {
+        Some(s) => s,
+        None => {
+            drop(guard);
+            drop(expired);
+            return Err((
+                "404 Not Found".into(),
+                "session not found or expired".into(),
+            ));
+        }
+    };
+    session.last_activity = now;
 
     let enc_path = session.session_dir.join("encrypted.qvlt");
     let dec_header = decrypt_file(
@@ -441,12 +638,16 @@ fn handle_decrypt(req: &ParsedRequest, store: &SessionStore) -> Result<String, (
     let recovered_size = fs::metadata(&rec_path).map(|m| m.len()).unwrap_or(0);
     let round_trip_match = files_match_byte_for_byte(&orig_path, &rec_path).unwrap_or(false);
     session.decrypted_ready = round_trip_match;
+    let orig_filename = session.original_filename.clone();
+    let orig_size = session.original_size;
+    drop(guard);
+    drop(expired);
 
     Ok(format!(
         r#"{{"session_id":"{}","filename":"{}","original_size":{},"recovered_size":{},"authenticated_chunks":{},"round_trip_match":{},"decryption_status":"{}"}}"#,
         json_escape(session_id),
-        json_escape(&session.original_filename),
-        session.original_size,
+        json_escape(&orig_filename),
+        orig_size,
         recovered_size,
         dec_header.chunk_count,
         round_trip_match,
@@ -458,17 +659,30 @@ fn handle_decrypt(req: &ParsedRequest, store: &SessionStore) -> Result<String, (
     ))
 }
 
-fn handle_client(mut stream: TcpStream, store: &SessionStore) {
+fn handle_client(mut stream: TcpStream, store: &SessionStore, cors_allowlist: &[String]) {
+    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
-        Err(err) => {
-            let _ = write_json_error(&mut stream, "400 Bad Request", &err);
+        Err((status, err)) => {
+            let _ = write_json_error(&mut stream, &status, &[], &err);
             return;
         }
     };
 
+    let cors_headers = cors_headers_for_origin(
+        req.headers.get("origin").map(String::as_str),
+        cors_allowlist,
+    );
+
     if req.method == "OPTIONS" {
-        let _ = write_response(&mut stream, "204 No Content", "text/plain", &[], b"");
+        let _ = write_response(
+            &mut stream,
+            "204 No Content",
+            "text/plain",
+            &cors_headers,
+            b"",
+        );
         return;
     }
 
@@ -479,7 +693,7 @@ fn handle_client(mut stream: TcpStream, store: &SessionStore) {
                 &mut stream,
                 "200 OK",
                 "application/json",
-                &[],
+                &cors_headers,
                 body.as_bytes(),
             );
         }
@@ -489,12 +703,12 @@ fn handle_client(mut stream: TcpStream, store: &SessionStore) {
                     &mut stream,
                     "200 OK",
                     "application/json",
-                    &[],
+                    &cors_headers,
                     json.as_bytes(),
                 );
             }
             Err((status, msg)) => {
-                let _ = write_json_error(&mut stream, &status, &msg);
+                let _ = write_json_error(&mut stream, &status, &cors_headers, &msg);
             }
         },
         ("POST", "/api/decrypt") => match handle_decrypt(&req, store) {
@@ -503,82 +717,146 @@ fn handle_client(mut stream: TcpStream, store: &SessionStore) {
                     &mut stream,
                     "200 OK",
                     "application/json",
-                    &[],
+                    &cors_headers,
                     json.as_bytes(),
                 );
             }
             Err((status, msg)) => {
-                let _ = write_json_error(&mut stream, &status, &msg);
+                let _ = write_json_error(&mut stream, &status, &cors_headers, &msg);
             }
         },
         ("GET", "/api/download/qvlt") => {
             let Some(session_id) = req.query.get("session") else {
-                let _ = write_json_error(&mut stream, "400 Bad Request", "missing session");
+                let _ = write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &cors_headers,
+                    "missing session",
+                );
                 return;
             };
-            let guard = match store.lock() {
+            let now = Instant::now();
+            let mut guard = match store.lock() {
                 Ok(g) => g,
                 Err(_) => {
-                    let _ =
-                        write_json_error(&mut stream, "500 Internal Server Error", "lock error");
+                    let _ = write_json_error(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &cors_headers,
+                        "lock error",
+                    );
                     return;
                 }
             };
-            let Some(session) = guard.get(session_id) else {
-                let _ = write_json_error(&mut stream, "404 Not Found", "session not found");
+            let expired = purge_expired_sessions(&mut guard, now, SESSION_TTL);
+            let Some(session) = guard.sessions.get_mut(session_id) else {
+                drop(guard);
+                drop(expired);
+                let _ = write_json_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &cors_headers,
+                    "session not found",
+                );
                 return;
             };
-            let Ok(bytes) = fs::read(session.session_dir.join("encrypted.qvlt")) else {
-                let _ = write_json_error(&mut stream, "404 Not Found", "encrypted file missing");
+            session.last_activity = now;
+            let qvlt_path = session.session_dir.join("encrypted.qvlt");
+            let orig_name = session.original_filename.clone();
+            drop(guard);
+            drop(expired);
+            let Ok(bytes) = fs::read(qvlt_path) else {
+                let _ = write_json_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &cors_headers,
+                    "encrypted file missing",
+                );
                 return;
             };
-            let stem = Path::new(&session.original_filename)
+            let stem = Path::new(&orig_name)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("encrypted");
             let disp = format!("attachment; filename=\"{stem}.qvlt\"");
+            let mut headers = cors_headers.clone();
+            headers.push(("Content-Disposition", &disp));
             let _ = write_response(
                 &mut stream,
                 "200 OK",
                 "application/octet-stream",
-                &[("Content-Disposition", &disp)],
+                &headers,
                 &bytes,
             );
         }
         ("GET", "/api/download/recovered") => {
             let Some(session_id) = req.query.get("session") else {
-                let _ = write_json_error(&mut stream, "400 Bad Request", "missing session");
+                let _ = write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &cors_headers,
+                    "missing session",
+                );
                 return;
             };
-            let guard = match store.lock() {
+            let now = Instant::now();
+            let mut guard = match store.lock() {
                 Ok(g) => g,
                 Err(_) => {
-                    let _ =
-                        write_json_error(&mut stream, "500 Internal Server Error", "lock error");
+                    let _ = write_json_error(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &cors_headers,
+                        "lock error",
+                    );
                     return;
                 }
             };
-            let Some(session) = guard.get(session_id) else {
-                let _ = write_json_error(&mut stream, "404 Not Found", "session not found");
+            let expired = purge_expired_sessions(&mut guard, now, SESSION_TTL);
+            let Some(session) = guard.sessions.get_mut(session_id) else {
+                drop(guard);
+                drop(expired);
+                let _ = write_json_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &cors_headers,
+                    "session not found",
+                );
                 return;
             };
+            session.last_activity = now;
             if !session.decrypted_ready {
-                let _ = write_json_error(&mut stream, "400 Bad Request", "file not decrypted yet");
+                drop(guard);
+                drop(expired);
+                let _ = write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &cors_headers,
+                    "file not decrypted yet",
+                );
                 return;
             }
-            let Ok(bytes) = fs::read(session.session_dir.join("recovered.txt")) else {
-                let _ = write_json_error(&mut stream, "404 Not Found", "recovered file missing");
+            let rec_path = session.session_dir.join("recovered.txt");
+            let orig_name = session.original_filename.clone();
+            drop(guard);
+            drop(expired);
+            let Ok(bytes) = fs::read(rec_path) else {
+                let _ = write_json_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &cors_headers,
+                    "recovered file missing",
+                );
                 return;
             };
-            let disp = format!(
-                "attachment; filename=\"recovered_{}\"",
-                session.original_filename
-            );
+            let disp = format!("attachment; filename=\"recovered_{orig_name}\"");
+            let mut headers = cors_headers.clone();
+            headers.push(("Content-Disposition", &disp));
             let _ = write_response(
                 &mut stream,
                 "200 OK",
                 "text/plain; charset=utf-8",
-                &[("Content-Disposition", &disp)],
+                &headers,
                 &bytes,
             );
         }
@@ -588,22 +866,30 @@ fn handle_client(mut stream: TcpStream, store: &SessionStore) {
                     &mut stream,
                     "200 OK",
                     "application/json",
-                    &[],
+                    &cors_headers,
                     body.as_bytes(),
                 );
             }
             Err((status, msg)) => {
-                let _ = write_json_error(&mut stream, &status, &msg);
+                let _ = write_json_error(&mut stream, &status, &cors_headers, &msg);
             }
         },
         _ => {
-            let _ = write_json_error(&mut stream, "404 Not Found", "endpoint not found");
+            let _ = write_json_error(
+                &mut stream,
+                "404 Not Found",
+                &cors_headers,
+                "endpoint not found",
+            );
         }
     }
 }
 
 fn main() {
     let listen_addr = std::env::var(LISTEN_ADDR_ENV).unwrap_or_else(|_| LISTEN_ADDR.to_owned());
+    let cors_allowlist = Arc::new(parse_cors_allowlist(
+        &std::env::var(CORS_ORIGINS_ENV).unwrap_or_default(),
+    ));
     let listener = TcpListener::bind(&listen_addr).unwrap_or_else(|e| {
         eprintln!("Failed to bind {listen_addr}: {e}");
         std::process::exit(1);
@@ -611,12 +897,13 @@ fn main() {
     println!("QuantumVault Live Encryption Lab server listening on http://{listen_addr}");
     println!("Using Rust file_crypto / dek / nonce modules (this lab does not mount FUSE)");
 
-    let store: SessionStore = Arc::new(Mutex::new(HashMap::new()));
+    let store: SessionStore = Arc::new(Mutex::new(SessionState::new()));
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
                 let store_clone = Arc::clone(&store);
-                std::thread::spawn(move || handle_client(stream, &store_clone));
+                let allowlist_clone = Arc::clone(&cors_allowlist);
+                std::thread::spawn(move || handle_client(stream, &store_clone, &allowlist_clone));
             }
             Err(err) => {
                 eprintln!("Accept error: {err}");
@@ -660,7 +947,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_and_cleanup_api_operations_round_trip() {
-        let store: SessionStore = Arc::new(Mutex::new(HashMap::new()));
+        let store: SessionStore = Arc::new(Mutex::new(SessionState::new()));
         let bytes = b"safe lab API regression sample".to_vec();
         let mut encrypt_request = request("POST", "/api/encrypt", bytes.clone());
         encrypt_request
@@ -684,15 +971,173 @@ mod tests {
             cleanup_session(&cleanup_request, &store).unwrap(),
             r#"{"cleaned":true}"#
         );
-        assert!(store.lock().unwrap().is_empty());
+        assert!(store.lock().unwrap().sessions.is_empty());
     }
 
     #[test]
     fn encrypt_api_rejects_oversized_body() {
-        let store: SessionStore = Arc::new(Mutex::new(HashMap::new()));
+        let store: SessionStore = Arc::new(Mutex::new(SessionState::new()));
         let req = request("POST", "/api/encrypt", vec![0; MAX_UPLOAD_BYTES + 1]);
         let error = handle_encrypt(&req, &store).unwrap_err();
         assert_eq!(error.0, "413 Payload Too Large");
-        assert!(store.lock().unwrap().is_empty());
+        assert!(store.lock().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn cors_is_closed_by_default_and_matches_exact_origins_only() {
+        assert!(parse_cors_allowlist("").is_empty());
+        assert!(parse_cors_allowlist(" * , ").is_empty());
+        assert!(cors_headers_for_origin(Some("https://prajwal-dn.github.io"), &[]).is_empty());
+
+        let allowlist = parse_cors_allowlist("https://prajwal-dn.github.io, http://localhost:5173");
+        let allowed = cors_headers_for_origin(Some("https://prajwal-dn.github.io"), &allowlist);
+        assert!(allowed.contains(&(
+            "Access-Control-Allow-Origin",
+            "https://prajwal-dn.github.io"
+        )));
+        assert!(allowed.contains(&("Vary", "Origin")));
+        assert!(allowed.contains(&("Access-Control-Allow-Methods", "GET, POST, OPTIONS")));
+
+        assert!(cors_headers_for_origin(Some("https://evil.example"), &allowlist).is_empty());
+        assert!(cors_headers_for_origin(None, &allowlist).is_empty());
+    }
+
+    #[test]
+    fn session_capacity_enforces_limit_with_429_and_frees_on_cleanup() {
+        let store: SessionStore = Arc::new(Mutex::new(SessionState::new()));
+        let req = request("POST", "/api/encrypt", b"cap-test".to_vec());
+        let mut ids = Vec::new();
+        for _ in 0..MAX_SESSIONS {
+            let res = handle_encrypt(&req, &store).unwrap();
+            ids.push(session_id(&res));
+        }
+
+        let err = handle_encrypt(&req, &store).unwrap_err();
+        assert_eq!(err.0, "429 Too Many Requests");
+
+        let mut cleanup_req = request("POST", "/api/cleanup", Vec::new());
+        cleanup_req
+            .query
+            .insert("session".to_owned(), ids.pop().unwrap());
+        cleanup_session(&cleanup_req, &store).unwrap();
+
+        let res = handle_encrypt(&req, &store).unwrap();
+        ids.push(session_id(&res));
+        assert_eq!(store.lock().unwrap().sessions.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn expired_sessions_are_cleaned_without_deleting_active_sessions() {
+        let store: SessionStore = Arc::new(Mutex::new(SessionState::new()));
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        let req = request("POST", "/api/encrypt", b"ttl-test".to_vec());
+        let id_old = session_id(&handle_encrypt_with_config(&req, &store, 32, t0, ttl).unwrap());
+        let id_active = session_id(&handle_encrypt_with_config(&req, &store, 32, t0, ttl).unwrap());
+
+        let old_dir = store
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id_old)
+            .unwrap()
+            .session_dir
+            .clone();
+        assert!(old_dir.exists());
+
+        // Touch active session at t0 + 40s
+        let mut dec_active = request("POST", "/api/decrypt", Vec::new());
+        dec_active
+            .query
+            .insert("session".to_owned(), id_active.clone());
+        handle_decrypt_at(&dec_active, &store, t0 + Duration::from_secs(40), ttl).unwrap();
+
+        // At t0 + 70s, id_old is expired (>=60s) while id_active was active 30s ago
+        let mut dec_old = request("POST", "/api/decrypt", Vec::new());
+        dec_old.query.insert("session".to_owned(), id_old.clone());
+        let err =
+            handle_decrypt_at(&dec_old, &store, t0 + Duration::from_secs(70), ttl).unwrap_err();
+        assert_eq!(err.0, "404 Not Found");
+        assert!(!old_dir.exists());
+
+        let guard = store.lock().unwrap();
+        assert!(!guard.sessions.contains_key(&id_old));
+        assert!(guard.sessions.contains_key(&id_active));
+    }
+
+    #[test]
+    fn concurrent_encrypt_requests_cannot_exceed_session_limit() {
+        let store: SessionStore = Arc::new(Mutex::new(SessionState::new()));
+        let handles: Vec<_> = (0..48)
+            .map(|i| {
+                let s = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    let req = request("POST", "/api/encrypt", format!("payload-{i}").into_bytes());
+                    handle_encrypt(&req, &s)
+                })
+            })
+            .collect();
+
+        let mut ok_count = 0usize;
+        let mut limited_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(_) => ok_count += 1,
+                Err((status, _)) => {
+                    assert_eq!(status, "429 Too Many Requests");
+                    limited_count += 1;
+                }
+            }
+        }
+        assert_eq!(ok_count, MAX_SESSIONS);
+        assert_eq!(limited_count, 16);
+        assert_eq!(store.lock().unwrap().sessions.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn parse_cors_allowlist_normalizes_trailing_slash_and_rejects_paths() {
+        let allowlist = parse_cors_allowlist(
+            "https://prajwal-dn.github.io/, https://evil.example/path, http://localhost:5173, ftp://bad.example, *",
+        );
+        assert_eq!(
+            allowlist,
+            vec![
+                "https://prajwal-dn.github.io".to_owned(),
+                "http://localhost:5173".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn read_http_request_rejects_malformed_and_oversized_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let h1 = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .write_all(
+                    b"POST /api/encrypt HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let (mut s1, _) = listener.accept().unwrap();
+        let err1 = read_http_request(&mut s1).err().unwrap();
+        assert_eq!(err1.0, "400 Bad Request");
+        h1.join().unwrap();
+
+        let h2 = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let msg = format!(
+                "POST /api/encrypt HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                MAX_UPLOAD_BYTES + 1
+            );
+            client.write_all(msg.as_bytes()).unwrap();
+        });
+        let (mut s2, _) = listener.accept().unwrap();
+        let err2 = read_http_request(&mut s2).err().unwrap();
+        assert_eq!(err2.0, "413 Payload Too Large");
+        h2.join().unwrap();
     }
 }

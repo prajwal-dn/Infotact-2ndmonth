@@ -1,3 +1,4 @@
+import { apiUrl } from '../lib/api';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
@@ -110,7 +111,7 @@ export const EncryptionLabPage: React.FC = () => {
 
   const checkHealth = async () => {
     try {
-      const res = await fetch('/api/health', { cache: 'no-store' });
+      const res = await fetch(apiUrl('/api/health'), { cache: 'no-store' });
       if (!res.ok) {
         setBackendOnline(false);
         return;
@@ -141,7 +142,7 @@ export const EncryptionLabPage: React.FC = () => {
   useEffect(() => {
     const sessionId = encResult?.session_id;
     if (!sessionId) return;
-    const endpoint = `/api/cleanup?session=${encodeURIComponent(sessionId)}`;
+    const endpoint = apiUrl(`/api/cleanup?session=${encodeURIComponent(sessionId)}`);
     const cleanupOnPageHide = () => {
       if (cleanedSessionsRef.current.has(sessionId)) return;
       const queued = navigator.sendBeacon(endpoint, new Blob([], { type: 'text/plain' }));
@@ -182,7 +183,7 @@ export const EncryptionLabPage: React.FC = () => {
 
     try {
       const bytes = await selectedFile.arrayBuffer();
-      const res = await fetch('/api/encrypt', {
+      const res = await fetch(apiUrl('/api/encrypt'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -198,7 +199,7 @@ export const EncryptionLabPage: React.FC = () => {
       if (!isEncryptResponse(payload)) {
         if (isRecord(payload) && typeof payload.session_id === 'string') {
           const session = encodeURIComponent(payload.session_id);
-          void fetch(`/api/cleanup?session=${session}`, { method: 'POST', keepalive: true }).catch(() => undefined);
+          void fetch(apiUrl(`/api/cleanup?session=${session}`), { method: 'POST', keepalive: true }).catch(() => undefined);
         }
         throw new Error('The Rust API returned an incomplete encryption response.');
       }
@@ -221,7 +222,7 @@ export const EncryptionLabPage: React.FC = () => {
 
     try {
       const res = await fetch(
-        `/api/decrypt?session=${encodeURIComponent(encResult.session_id)}`,
+        apiUrl(`/api/decrypt?session=${encodeURIComponent(encResult.session_id)}`),
         { method: 'POST' }
       );
       if (!res.ok) {
@@ -254,8 +255,8 @@ export const EncryptionLabPage: React.FC = () => {
     setErrorMsg(null);
     setSuccessMsg(null);
     const endpoint = kind === 'qvlt'
-      ? `/api/download/qvlt?session=${encodeURIComponent(encResult.session_id)}`
-      : `/api/download/recovered?session=${encodeURIComponent(encResult.session_id)}`;
+      ? apiUrl(`/api/download/qvlt?session=${encodeURIComponent(encResult.session_id)}`)
+      : apiUrl(`/api/download/recovered?session=${encodeURIComponent(encResult.session_id)}`);
     try {
       const response = await fetch(endpoint);
       if (!response.ok) {
@@ -292,7 +293,7 @@ export const EncryptionLabPage: React.FC = () => {
     const sessionId = encResult?.session_id;
     try {
       if (sessionId) {
-        const response = await fetch(`/api/cleanup?session=${encodeURIComponent(sessionId)}`, {
+        const response = await fetch(apiUrl(`/api/cleanup?session=${encodeURIComponent(sessionId)}`), {
           method: 'POST',
         });
         if (!response.ok) {
