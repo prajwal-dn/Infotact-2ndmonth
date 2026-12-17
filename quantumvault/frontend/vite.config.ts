@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
+  base: '/Infotact-2ndmonth/',
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,

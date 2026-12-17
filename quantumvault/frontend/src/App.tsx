@@ -135,7 +135,7 @@ function HomePage() {
   return (
     <div className="home-page">
       <section className="hero-section" aria-labelledby="hero-title">
-        {playBackgroundVideo && <video className="hero-video" autoPlay muted loop playsInline preload="auto" aria-hidden="true"><source src="/quantumvault-coins.mp4" type="video/mp4"/></video>}
+        {playBackgroundVideo && <video className="hero-video" autoPlay muted loop playsInline preload="auto" aria-hidden="true"><source src={`${import.meta.env.BASE_URL}quantumvault-coins.mp4`} type="video/mp4"/></video>}
         <div className="hero-shade" aria-hidden="true"/>
         <div className="hero-content">
           <p className="eyebrow hero-eyebrow"><span/> RUST · LINUX · FUSE</p>
@@ -193,7 +193,7 @@ function HomePage() {
           </div>
           <div className="film-frame">
             <video className="film-video" autoPlay muted loop playsInline preload="metadata" aria-label="Supplied Portals DeFi visual reference video">
-              <source src="/quantumvault-video-reference.mp4" type="video/mp4"/>
+              <source src={`${import.meta.env.BASE_URL}quantumvault-video-reference.mp4`} type="video/mp4"/>
               Your browser does not support the video element.
             </video>
           </div>
@@ -319,10 +319,10 @@ export function App() {
     <main ref={appRef} className={`app app-${route} ${route === 'home' ? '' : 'app-grid-interactive'}`}>
       <header className={`navbar ${route === 'home' ? 'navbar-home' : ''}`}>
         <div className="navbar-inner">
-          <a className="brand" href="#/home" onClick={(event) => { event.preventDefault(); navigate('home'); }} aria-label="QuantumVault home"><img className="brand-image" src="/quantumvault-logo.png" alt=""/><span>QuantumVault</span></a>
+          <a className="brand" href="#/home" onClick={(event) => { event.preventDefault(); navigate('home'); }} aria-label="QuantumVault home"><img className="brand-image" src={`${import.meta.env.BASE_URL}quantumvault-logo.png`} alt=""/><span>QuantumVault</span></a>
           <div className={`backend-indicator backend-${backendStatus}`} role="status" aria-live="polite">
             <span className="backend-light" aria-hidden="true"/>
-            <span>{backendStatus === 'connected' ? 'Lab API connected' : backendStatus === 'offline' ? 'Lab API offline' : 'Checking lab API'}</span>
+            <span>{backendStatus === 'connected' ? 'Lab API connected' : backendStatus === 'offline' ? 'Frontend Demo (Lab API offline)' : 'Checking lab API'}</span>
           </div>
           <button className="mobile-menu-button" aria-label={menuOpen ? 'Close navigation' : 'Open navigation'} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? <X/> : <Menu/>}</button>
           <nav className={menuOpen ? 'site-nav open' : 'site-nav'} aria-label="Main navigation">
@@ -340,7 +340,7 @@ export function App() {
         {route === 'demo' && <DemoPage/>}
         {route === 'live' && <LivePage/>}
       </div>
-      {route !== 'home' && <footer className="site-footer content-width"><a className="brand" href="#/home" onClick={(event) => { event.preventDefault(); navigate('home'); }}><img className="brand-image" src="/quantumvault-logo.png" alt=""/><span>QuantumVault</span></a><span>EDUCATIONAL SECURITY ENGINEERING PROTOTYPE</span><a href="#/home" onClick={(event) => { event.preventDefault(); navigate('home'); }}>Back home ↑</a></footer>}
+      {route !== 'home' && <footer className="site-footer content-width"><a className="brand" href="#/home" onClick={(event) => { event.preventDefault(); navigate('home'); }}><img className="brand-image" src={`${import.meta.env.BASE_URL}quantumvault-logo.png`} alt=""/><span>QuantumVault</span></a><span>FRONTEND DEMONSTRATION · EDUCATIONAL SECURITY ENGINEERING PROTOTYPE</span><a href="#/home" onClick={(event) => { event.preventDefault(); navigate('home'); }}>Back home ↑</a></footer>}
     </main>
   );
 }
