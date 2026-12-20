@@ -29,7 +29,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 /* Navigation and video-led landing page */
 .app { min-height: 100vh; }
 .app-grid-interactive { isolation: isolate; }
-.app-grid-interactive::before { content: ""; position: fixed; z-index: 0; inset: 0; pointer-events: none; background-image: radial-gradient(circle 250px at var(--cursor-x, -1000px) var(--cursor-y, -1000px), #a58a5a1c 0%, transparent 100%), linear-gradient(#2b26440c 1px, transparent 1px), linear-gradient(90deg, #2b26440c 1px, transparent 1px); background-size: 100% 100%, 34px 34px, 34px 34px; background-repeat: no-repeat, repeat, repeat; }
+.interactive-grid-canvas { position: fixed; z-index: 0; inset: 0; pointer-events: none; }
 .app-grid-interactive > .route-content, .app-grid-interactive > .site-footer { position: relative; z-index: 1; }
 .navbar { position: sticky; z-index: 30; top: 0; width: 100%; padding: 15px 24px; border-bottom: 1px solid #e5e5e5; background: #f5f5f5f2; backdrop-filter: blur(12px); }
 .navbar-home { position: absolute; top: 0; left: 0; border-bottom-color: #ffffff24; color: #fff; background: transparent; backdrop-filter: none; }

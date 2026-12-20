@@ -1,5 +1,6 @@
 import { apiUrl } from './lib/api';
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { InteractiveGrid } from './components/InteractiveGrid';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight, Check, FileKey2, FileText, FolderClosed, KeyRound, LockKeyhole,
   Menu, RotateCcw, Shield, Terminal, Trash2, X,
@@ -248,7 +249,6 @@ export function App() {
   const [route, setRoute] = useState<Route>(parseRoute);
   const [menuOpen, setMenuOpen] = useState(false);
   const [backendStatus, setBackendStatus] = useState<BackendStatus>('checking');
-  const appRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -288,28 +288,6 @@ export function App() {
     setMenuOpen(false);
   }, [route]);
 
-  useEffect(() => {
-    const app = appRef.current;
-    if (!app || route === 'home' || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-
-    const updateGridFocus = (event: PointerEvent) => {
-      if (event.pointerType === 'touch') return;
-      app.style.setProperty('--cursor-x', `${event.clientX}px`);
-      app.style.setProperty('--cursor-y', `${event.clientY}px`);
-    };
-    const resetGridFocus = () => {
-      app.style.setProperty('--cursor-x', '-1000px');
-      app.style.setProperty('--cursor-y', '-1000px');
-    };
-
-    app.addEventListener('pointermove', updateGridFocus, { passive: true });
-    app.addEventListener('pointerleave', resetGridFocus);
-    return () => {
-      app.removeEventListener('pointermove', updateGridFocus);
-      app.removeEventListener('pointerleave', resetGridFocus);
-    };
-  }, [route]);
-
   const navigate = (next: Route) => {
     setMenuOpen(false);
     if (route === next) window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -317,7 +295,8 @@ export function App() {
   };
 
   return (
-    <main ref={appRef} className={`app app-${route} ${route === 'home' ? '' : 'app-grid-interactive'}`}>
+    <main className={`app app-${route} ${route === 'home' ? '' : 'app-grid-interactive'}`}>
+      {route !== 'home' && <InteractiveGrid />}
       <header className={`navbar ${route === 'home' ? 'navbar-home' : ''}`}>
         <div className="navbar-inner">
           <a className="brand" href="#/home" onClick={(event) => { event.preventDefault(); navigate('home'); }} aria-label="QuantumVault home"><img className="brand-image" src={`${import.meta.env.BASE_URL}quantumvault-logo.png`} alt=""/><span>QuantumVault</span></a>
